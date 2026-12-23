@@ -96,7 +96,7 @@ import { TrafficOverlay, getAllTrafficControls, trafficControlKey } from './comp
 import { diffGrid, mergeAcceptedIntoBaseline } from './gridSync';
 import {
   TileType, GridData, Point, GridTile, Vehicle, VehicleType, RailcarType, EconomyState, BuildingConfig,
-  ItemDef, Cargo, ItemId, PlantGrowthSettings, ParkedTrailer, TrafficState, TrafficControl, TrafficLightPhase,
+  ItemDef, ItemList, Cargo, ItemId, PlantGrowthSettings, ParkedTrailer, TrafficState, TrafficControl, TrafficLightPhase,
   LayoutSnapshot, ServiceVehicleType, SERVICE_VEHICLE_TYPES, isServiceVehicleType,
   hasEmergencyLights,
   RepairRecipe, ActiveRepair, IllnessRecipe, ActivePatient,
@@ -948,6 +948,7 @@ function removeItemFromEconomy(economy: EconomyState, itemId: string): EconomySt
     itemDefs: (economy.itemDefs || []).filter(d => d.id !== itemId),
     buildings,
     parkedTrailers,
+    quickStockItems: (economy.quickStockItems || []).filter(id => id !== itemId),
   };
 }
 
@@ -9357,10 +9358,25 @@ export default function App() {
       buildings,
       parkedTrailers,
     );
+    const itemIds = new Set(itemDefs.map(d => d.id));
+    const buildingKeys = new Set(Object.keys(buildings));
+    const standardListId =
+      typeof eco?.standardListId === 'string' && eco.standardListId.trim()
+        ? eco.standardListId.trim()
+        : null;
+    const quickStockItems = Array.isArray(eco?.quickStockItems)
+      ? eco!.quickStockItems.filter((id): id is string => typeof id === 'string' && itemIds.has(id))
+      : [];
+    const quickStockBuildings = Array.isArray(eco?.quickStockBuildings)
+      ? eco!.quickStockBuildings.filter((key): key is string => typeof key === 'string' && buildingKeys.has(key))
+      : [];
     return {
       itemDefs,
       buildings,
       parkedTrailers,
+      standardListId,
+      quickStockItems,
+      quickStockBuildings,
       showInventoryLabels: eco?.showInventoryLabels ?? true,
       showCargoLabels: eco?.showCargoLabels ?? true,
       showTrailerCargoLabels: eco?.showTrailerCargoLabels ?? eco?.showCargoLabels ?? true,
@@ -9565,6 +9581,9 @@ export default function App() {
     itemDefs: [],
     buildings: {},
     parkedTrailers: {},
+    standardListId: null,
+    quickStockItems: [],
+    quickStockBuildings: [],
     showInventoryLabels: true,
     showCargoLabels: true,
     showTrailerCargoLabels: true,
@@ -9588,6 +9607,13 @@ export default function App() {
   const [newItemName, setNewItemName] = useState('');
   const [newItemEmoji, setNewItemEmoji] = useState('📦');
   const [editingItemEmoji, setEditingItemEmoji] = useState<string | null>(null);
+  const [itemLists, setItemLists] = useState<ItemList[] | null>(null);
+  const [savingStandardList, setSavingStandardList] = useState(false);
+  const [standardListNameDraft, setStandardListNameDraft] = useState('');
+  const [renamingListId, setRenamingListId] = useState<string | null>(null);
+  const [renameListDraft, setRenameListDraft] = useState('');
+  const [quickStockQty, setQuickStockQty] = useState('20');
+  const [quickStockResult, setQuickStockResult] = useState('');
   const [showPlantGrowth, setShowPlantGrowth] = useState(false);
 
   const getCycleRemainingForBuilding = useCallback((cfg: BuildingConfig, buildingKey?: string) => {
@@ -9694,6 +9720,22 @@ export default function App() {
     },
     [roomCode, setEconomy],
   );
+
+  const persistEconomy = useCallback((next: EconomyState) => {
+    const normalized = normalizeEconomy(next);
+    setEconomy(normalized);
+    const rc = roomCodeRef.current || roomCode;
+    if (rc) socket.emit('update-economy', { roomCode: rc, economy: normalized });
+    return normalized;
+  }, [roomCode, setEconomy]);
+
+  useEffect(() => {
+    if (!roomCode || itemLists == null) return;
+    const chosen = localEconomyRef.current.standardListId;
+    if (!chosen) return;
+    if (itemLists.some(list => list.id === chosen)) return;
+    persistEconomy({ ...localEconomyRef.current, standardListId: null });
+  }, [itemLists, roomCode, persistEconomy, economy.standardListId]);
 
   /**
    * Always apply traffic updates against localTrafficRef (not possibly-stale React
@@ -9970,12 +10012,18 @@ export default function App() {
       setSimulations(newSimulations);
     };
 
+    const handleItemLists = (lists: ItemList[]) => {
+      setItemLists(Array.isArray(lists) ? lists : []);
+    };
+
     socket.on('layouts-updated', handleLayouts);
     socket.on('simulations-updated', handleSims);
+    socket.on('item-lists-updated', handleItemLists);
 
     return () => {
       socket.off('layouts-updated', handleLayouts);
       socket.off('simulations-updated', handleSims);
+      socket.off('item-lists-updated', handleItemLists);
     };
   }, []);
 
@@ -17777,6 +17825,7 @@ export default function App() {
               transition={{ duration: 0.15 }}
               className="fixed top-0 right-0 bottom-0 w-96 bg-white/95 backdrop-blur-md shadow-2xl border-l border-slate-200 z-[110] flex flex-col overscroll-contain"
               data-grid-control
+              data-testid="logistics-panel"
               {...blockGridPointerEvents}
             >
               <div className="p-4 border-b flex items-center justify-between bg-emerald-50">
@@ -17802,6 +17851,7 @@ export default function App() {
                       }}
                       placeholder="e.g. lumber"
                       className="flex-1 border rounded px-2 py-1 text-xs"
+                      data-testid="new-item-name"
                     />
                     <button
                       onClick={() => {
@@ -17823,6 +17873,7 @@ export default function App() {
                         setNewItemEmoji('📦');
                       }}
                       className="px-3 bg-emerald-600 text-white rounded text-xs"
+                      data-testid="add-item-button"
                     >
                       Add
                     </button>
@@ -17831,10 +17882,65 @@ export default function App() {
                     <div className="text-[10px] text-slate-500 mb-0.5">Icon for new item</div>
                     <ItemEmojiPicker value={newItemEmoji} onChange={setNewItemEmoji} compact />
                   </div>
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      className="text-[10px] px-1.5 py-0.5 bg-slate-100 rounded hover:bg-slate-200"
+                      data-testid="items-select-all"
+                      onClick={() => persistEconomy({
+                        ...economy,
+                        quickStockItems: (economy.itemDefs || []).map(d => d.id),
+                      })}
+                    >
+                      Select all
+                    </button>
+                    <button
+                      type="button"
+                      className="text-[10px] px-1.5 py-0.5 bg-slate-100 rounded hover:bg-slate-200"
+                      data-testid="items-clear"
+                      onClick={() => persistEconomy({ ...economy, quickStockItems: [] })}
+                    >
+                      Clear
+                    </button>
+                  </div>
                   <div className="mt-2 flex flex-wrap gap-1">
-                    {(economy.itemDefs || []).map(def => (
-                      <div key={def.id} className="flex flex-col max-w-full">
-                        <span className="px-2 py-0.5 bg-slate-100 rounded text-xs flex items-center gap-1">
+                    {(economy.itemDefs || []).map(def => {
+                      const chosenList = (itemLists || []).find(list => list.id === economy.standardListId);
+                      const inStandard = !!(chosenList?.items || []).some(item => item.id === def.id);
+                      const checked = (economy.quickStockItems || []).includes(def.id);
+                      return (
+                      <div
+                        key={def.id}
+                        className="flex flex-col max-w-full"
+                        data-testid={`item-chip-${def.id}`}
+                        data-in-standard={inStandard ? 'true' : 'false'}
+                      >
+                        <span
+                          className={`px-2 py-0.5 rounded text-xs flex items-center gap-1 ${
+                            inStandard ? 'bg-emerald-50 border border-emerald-400' : 'bg-slate-100'
+                          }`}
+                          title={inStandard ? 'In standard list' : undefined}
+                        >
+                          <input
+                            type="checkbox"
+                            className="shrink-0"
+                            checked={checked}
+                            data-testid={`item-check-${def.id}`}
+                            aria-label={`Select ${def.name} for Quick Stock`}
+                            onChange={() => {
+                              const nextIds = new Set(economy.quickStockItems || []);
+                              if (nextIds.has(def.id)) nextIds.delete(def.id);
+                              else nextIds.add(def.id);
+                              persistEconomy({ ...economy, quickStockItems: Array.from(nextIds) });
+                            }}
+                          />
+                          {inStandard && (
+                            <span
+                              className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"
+                              title="In standard list"
+                              data-testid={`item-in-standard-${def.id}`}
+                            />
+                          )}
                           <button
                             type="button"
                             onClick={() => setEditingItemEmoji(editingItemEmoji === def.id ? null : def.id)}
@@ -17880,47 +17986,342 @@ export default function App() {
                           />
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                     {economy.itemDefs.length === 0 && (
                       <span className="text-slate-400 text-xs">No items defined yet. Add some to enable production.</span>
                     )}
                   </div>
                 </div>
 
-                <div className="border-t pt-3">
-                  <div className="font-semibold mb-1">Quick Stock (bulk add to buildings)</div>
-                  <div className="flex flex-wrap gap-1">
-                    {(economy.itemDefs || []).map(def => (
-                      <button
-                        key={def.id}
-                        onClick={() => {
-                          const nextB: Record<string, BuildingConfig> = {};
-                          Object.keys(economy.buildings).forEach(k => {
-                            const b = normalizeBuildingConfig({ ...economy.buildings[k] });
-                            if (!b.inventory) b.inventory = {};
-                            const add = getAcceptAmount(b, def.id, 20);
-                            if (add > 0) b.inventory[def.id] = (b.inventory[def.id] || 0) + add;
-                            nextB[k] = b;
-                          });
-                          const next = { ...economy, buildings: nextB };
-                          setEconomy(next);
-                          if (roomCode) socket.emit('update-economy', { roomCode, economy: next });
+                <div className="border-t pt-3" data-testid="standard-item-lists">
+                  <div className="font-semibold mb-1">Standard item lists</div>
+                  <p className="text-[10px] text-slate-500 mb-1">
+                    Save this game&apos;s items as a named library list, then use a list here to add any missing items.
+                  </p>
+                  {!savingStandardList ? (
+                    <button
+                      type="button"
+                      className="px-2 py-1 text-[10px] bg-emerald-600 text-white rounded"
+                      data-testid="save-standard-list"
+                      onClick={() => {
+                        setSavingStandardList(true);
+                        setStandardListNameDraft('');
+                      }}
+                    >
+                      Save current items as standard list
+                    </button>
+                  ) : (
+                    <div className="flex gap-1">
+                      <input
+                        value={standardListNameDraft}
+                        onChange={e => setStandardListNameDraft(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            (e.currentTarget.nextElementSibling as HTMLButtonElement | null)?.click();
+                          }
                         }}
-                        className="px-2 py-0.5 text-[10px] bg-emerald-100 hover:bg-emerald-200 rounded text-emerald-700"
+                        placeholder="List name"
+                        className="flex-1 border rounded px-2 py-1 text-xs"
+                        data-testid="standard-list-name-input"
+                      />
+                      <button
+                        type="button"
+                        className="px-2 py-1 text-[10px] bg-emerald-600 text-white rounded"
+                        data-testid="standard-list-save-confirm"
+                        onClick={() => {
+                          const name = standardListNameDraft.trim();
+                          if (!name) return;
+                          socket.emit('save-item-list', {
+                            name,
+                            items: (economy.itemDefs || []).map(d => ({
+                              id: d.id,
+                              name: d.name,
+                              emoji: d.emoji,
+                            })),
+                          });
+                          setSavingStandardList(false);
+                          setStandardListNameDraft('');
+                        }}
                       >
-                        +20 {getItemDisplayName(def.id, economy.itemDefs)}
+                        Save
                       </button>
-                    ))}
-                    {(economy.itemDefs || []).length === 0 && (
-                      <span className="text-xs text-slate-400">Create items above first.</span>
+                      <button
+                        type="button"
+                        className="px-2 py-1 text-[10px] bg-slate-100 rounded"
+                        onClick={() => {
+                          setSavingStandardList(false);
+                          setStandardListNameDraft('');
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                  <div className="mt-2 flex items-center gap-2">
+                    <span className="text-[10px] text-slate-500">This game:</span>
+                    <button
+                      type="button"
+                      className={`text-[10px] px-1.5 py-0.5 rounded ${
+                        !economy.standardListId ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100'
+                      }`}
+                      data-testid="standard-list-none"
+                      onClick={() => persistEconomy({ ...economy, standardListId: null })}
+                    >
+                      None
+                    </button>
+                    {economy.standardListId && (
+                      <span className="text-[10px] text-slate-600 truncate" data-testid="standard-list-current">
+                        {(itemLists || []).find(list => list.id === economy.standardListId)?.name || 'Selected list'}
+                      </span>
                     )}
                   </div>
-                  <div className="text-[9px] text-slate-400 mt-1">Adds to all warehouses, factories, stores etc.</div>
+                  <div className="mt-2 space-y-1">
+                    {(itemLists || []).length === 0 && (
+                      <div className="text-xs text-slate-400">No saved standard lists yet.</div>
+                    )}
+                    {(itemLists || []).map(list => (
+                      <div
+                        key={list.id}
+                        className={`p-2 rounded border text-xs ${
+                          economy.standardListId === list.id
+                            ? 'border-emerald-400 bg-emerald-50'
+                            : 'border-slate-200 bg-slate-50'
+                        }`}
+                        data-testid={`standard-list-row-${list.id}`}
+                        data-list-name={list.name}
+                      >
+                        {renamingListId === list.id ? (
+                          <div className="flex gap-1">
+                            <input
+                              value={renameListDraft}
+                              onChange={e => setRenameListDraft(e.target.value)}
+                              className="flex-1 border rounded px-2 py-0.5 text-xs"
+                              data-testid="standard-list-rename-input"
+                            />
+                            <button
+                              type="button"
+                              className="px-1.5 py-0.5 bg-emerald-600 text-white rounded text-[10px]"
+                              data-testid="standard-list-rename-confirm"
+                              onClick={() => {
+                                const name = renameListDraft.trim();
+                                if (!name) return;
+                                socket.emit('rename-item-list', { id: list.id, name });
+                                setRenamingListId(null);
+                                setRenameListDraft('');
+                              }}
+                            >
+                              Save
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between gap-1">
+                            <div className="min-w-0">
+                              <div className="font-medium truncate">{list.name}</div>
+                              <div className="text-[10px] text-slate-400">{(list.items || []).length} items</div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                className="text-[10px] px-1.5 py-0.5 bg-white border rounded hover:bg-emerald-50"
+                                data-testid={`standard-list-use-${list.id}`}
+                                onClick={() => {
+                                  const existing = new Set((economy.itemDefs || []).map(d => d.id));
+                                  const merged = [...(economy.itemDefs || [])];
+                                  (list.items || []).forEach(item => {
+                                    if (!item?.id || existing.has(item.id)) return;
+                                    merged.push({
+                                      id: item.id,
+                                      name: item.name,
+                                      emoji: item.emoji,
+                                    });
+                                    existing.add(item.id);
+                                  });
+                                  persistEconomy({
+                                    ...economy,
+                                    itemDefs: merged,
+                                    standardListId: list.id,
+                                  });
+                                }}
+                              >
+                                Use
+                              </button>
+                              <button
+                                type="button"
+                                className="text-[10px] px-1.5 py-0.5 bg-white border rounded hover:bg-slate-100"
+                                data-testid={`standard-list-rename-${list.id}`}
+                                onClick={() => {
+                                  setRenamingListId(list.id);
+                                  setRenameListDraft(list.name);
+                                }}
+                              >
+                                Rename
+                              </button>
+                              {auth.can('world.delete') && (
+                                <button
+                                  type="button"
+                                  className="text-[10px] px-1.5 py-0.5 bg-white border rounded text-red-600 hover:bg-red-50"
+                                  data-testid={`standard-list-delete-${list.id}`}
+                                  onClick={() => socket.emit('delete-item-list', list.id)}
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="border-t pt-3" data-testid="quick-stock">
+                  <div className="font-semibold mb-1">Quick Stock (bulk add to buildings)</div>
+                  {(() => {
+                    const liveItemIds = new Set((economy.itemDefs || []).map(d => d.id));
+                    const liveBuildingKeys = new Set(Object.keys(economy.buildings || {}));
+                    const checkedItemIds = (economy.quickStockItems || []).filter(id => liveItemIds.has(id));
+                    const checkedBuildingKeys = (economy.quickStockBuildings || []).filter(key => liveBuildingKeys.has(key));
+                    const qty = /^[1-9]\d*$/.test(quickStockQty.trim()) ? Number(quickStockQty.trim()) : null;
+                    const canAdd = checkedItemIds.length > 0 && checkedBuildingKeys.length > 0 && qty != null;
+                    return (
+                      <>
+                        <div className="text-[10px] text-slate-500 mb-1">Quick Stock list</div>
+                        <div className="flex flex-wrap gap-1 mb-2" data-testid="quick-stock-list">
+                          {checkedItemIds.length === 0 ? (
+                            <span className="text-xs text-slate-400">No items checked.</span>
+                          ) : (
+                            checkedItemIds.map(id => {
+                              const def = (economy.itemDefs || []).find(d => d.id === id);
+                              return (
+                                <span key={id} className="px-2 py-0.5 bg-emerald-50 rounded text-xs" data-testid={`quick-stock-item-${id}`}>
+                                  {getItemEmoji(id, economy.itemDefs)} {def?.name || id}
+                                </span>
+                              );
+                            })
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1 mb-2">
+                          <button
+                            type="button"
+                            className={`px-2 py-0.5 text-[10px] rounded ${quickStockQty === '20' ? 'bg-emerald-600 text-white' : 'bg-emerald-100 text-emerald-700'}`}
+                            data-testid="quick-stock-preset-20"
+                            onClick={() => setQuickStockQty('20')}
+                          >
+                            20
+                          </button>
+                          <button
+                            type="button"
+                            className={`px-2 py-0.5 text-[10px] rounded ${quickStockQty === '40' ? 'bg-emerald-600 text-white' : 'bg-emerald-100 text-emerald-700'}`}
+                            data-testid="quick-stock-preset-40"
+                            onClick={() => setQuickStockQty('40')}
+                          >
+                            40
+                          </button>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={quickStockQty}
+                            onChange={e => setQuickStockQty(e.target.value)}
+                            className="w-16 border rounded px-2 py-0.5 text-xs"
+                            data-testid="quick-stock-qty"
+                            aria-label="Quick Stock quantity"
+                          />
+                          <button
+                            type="button"
+                            disabled={!canAdd}
+                            className="px-2 py-0.5 text-[10px] bg-emerald-600 text-white rounded disabled:opacity-40"
+                            data-testid="quick-stock-add"
+                            onClick={() => {
+                              if (!canAdd || qty == null) return;
+                              const nextB: Record<string, BuildingConfig> = { ...economy.buildings };
+                              let received = 0;
+                              let full = 0;
+                              checkedBuildingKeys.forEach(k => {
+                                const b = normalizeBuildingConfig({ ...economy.buildings[k] });
+                                if (!b.inventory) b.inventory = {};
+                                let acceptedAny = false;
+                                checkedItemIds.forEach(itemId => {
+                                  const add = getAcceptAmount(b, itemId, qty);
+                                  if (add > 0) {
+                                    b.inventory[itemId] = (b.inventory[itemId] || 0) + add;
+                                    acceptedAny = true;
+                                  }
+                                });
+                                nextB[k] = b;
+                                if (acceptedAny) received += 1;
+                                else full += 1;
+                              });
+                              persistEconomy({
+                                ...economy,
+                                buildings: nextB,
+                                quickStockItems: checkedItemIds,
+                                quickStockBuildings: checkedBuildingKeys,
+                              });
+                              const names = checkedItemIds.map(id => {
+                                const def = (economy.itemDefs || []).find(d => d.id === id);
+                                return def?.name || id;
+                              });
+                              const what = names.length === 1 ? names[0] : `${names.length} items`;
+                              const bld = received === 1 ? 'building' : 'buildings';
+                              let msg = `Added ${qty} ${what} to ${received} ${bld}`;
+                              if (full > 0) msg += ` (${full} ${full === 1 ? 'was' : 'were'} full)`;
+                              setQuickStockResult(msg);
+                            }}
+                          >
+                            Add
+                          </button>
+                        </div>
+                        {(!checkedItemIds.length || !checkedBuildingKeys.length) && (
+                          <div className="text-[10px] text-slate-500" data-testid="quick-stock-hint">
+                            Check items and buildings first
+                          </div>
+                        )}
+                        {qty == null && (
+                          <div className="text-[10px] text-rose-600" data-testid="quick-stock-qty-error">
+                            Enter a positive whole number
+                          </div>
+                        )}
+                        {quickStockResult && (
+                          <div className="text-[10px] text-emerald-700 mt-1" data-testid="quick-stock-result">
+                            {quickStockResult}
+                          </div>
+                        )}
+                        <div className="text-[9px] text-slate-400 mt-1">
+                          Adds the quantity of each checked item to each checked building, up to remaining capacity.
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Buildings overview */}
                 <div className="border-t pt-3">
-                  <div className="font-semibold mb-2">Buildings</div>
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="font-semibold">Buildings</div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        className="text-[10px] px-1.5 py-0.5 bg-slate-100 rounded hover:bg-slate-200"
+                        data-testid="buildings-select-all"
+                        onClick={() => persistEconomy({
+                          ...economy,
+                          quickStockBuildings: Object.keys(economy.buildings || {}),
+                        })}
+                      >
+                        Select all
+                      </button>
+                      <button
+                        type="button"
+                        className="text-[10px] px-1.5 py-0.5 bg-slate-100 rounded hover:bg-slate-200"
+                        data-testid="buildings-clear"
+                        onClick={() => persistEconomy({ ...economy, quickStockBuildings: [] })}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
                   {Object.keys(economy.buildings).length === 0 ? (
                     <div className="text-xs text-slate-400">No economy buildings yet. Place a warehouse, factory, or store.</div>
                   ) : (
@@ -17930,14 +18331,29 @@ export default function App() {
                         const cycleRemaining = getCycleRemainingForBuilding(bcfg, bkey);
                         const staff = countEmployeesAtBuilding(economy.people, bkey);
                         const need = isProcessBuilding(bcfg) ? getRequiredEmployees(bcfg) : 0;
+                        const checked = (economy.quickStockBuildings || []).includes(bkey);
                         return (
                           <div
                             key={bkey}
                             className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/80"
+                            data-testid={`building-row-${bkey}`}
                           >
+                            <input
+                              type="checkbox"
+                              className="shrink-0"
+                              checked={checked}
+                              data-testid={`building-check-${bkey}`}
+                              aria-label={`Select building ${bkey} for Quick Stock`}
+                              onChange={() => {
+                                const nextKeys = new Set(economy.quickStockBuildings || []);
+                                if (nextKeys.has(bkey)) nextKeys.delete(bkey);
+                                else nextKeys.add(bkey);
+                                persistEconomy({ ...economy, quickStockBuildings: Array.from(nextKeys) });
+                              }}
+                            />
                             <div className="min-w-0 flex-1">
                               <div className="font-medium text-xs truncate">{getBuildingDisplayName(bcfg, bkey)}</div>
-                              <div className="text-[10px] text-slate-400 truncate">
+                              <div className="text-[10px] text-slate-400 truncate" data-testid={`building-stock-${bkey}`}>
                                 {bcfg.role} • {bkey}
                                 {invCount > 0 ? ` • ${invCount} in stock` : ''}
                                 {need > 0 ? ` • 👷${staff}/${need}` : ''}

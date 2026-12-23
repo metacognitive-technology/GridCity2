@@ -63,6 +63,13 @@ db.exec(`
     data TEXT,
     updatedAt INTEGER
   );
+
+  CREATE TABLE IF NOT EXISTS item_lists (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    items TEXT,
+    updatedAt INTEGER
+  );
   
   CREATE TABLE IF NOT EXISTS simulations (
     id TEXT PRIMARY KEY,
@@ -182,6 +189,53 @@ function socketCanDelete(socket: Socket): boolean {
   return permsInclude(perms, 'world.delete');
 }
 
+type ItemListItem = { id: string; name: string; emoji?: string };
+
+function parseItemListName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const name = raw.trim();
+  return name ? name : null;
+}
+
+function parseItemListItems(raw: unknown): ItemListItem[] | null {
+  if (!Array.isArray(raw)) return null;
+  const items: ItemListItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') return null;
+    const rec = entry as { id?: unknown; name?: unknown; emoji?: unknown };
+    if (typeof rec.id !== 'string' || !rec.id.trim()) return null;
+    if (typeof rec.name !== 'string' || !rec.name.trim()) return null;
+    if (rec.emoji != null && typeof rec.emoji !== 'string') return null;
+    const item: ItemListItem = { id: rec.id.trim(), name: rec.name.trim() };
+    if (typeof rec.emoji === 'string') item.emoji = rec.emoji;
+    items.push(item);
+  }
+  return items;
+}
+
+function loadItemLists() {
+  const rows = db.prepare('SELECT id, name, items, updatedAt FROM item_lists').all() as {
+    id: string;
+    name: string;
+    items: string;
+    updatedAt: number;
+  }[];
+  return rows.map((row) => {
+    let items: ItemListItem[] = [];
+    try {
+      const parsed = JSON.parse(row.items || '[]');
+      items = parseItemListItems(parsed) || [];
+    } catch {
+      items = [];
+    }
+    return { id: row.id, name: row.name, items, updatedAt: row.updatedAt };
+  });
+}
+
+function broadcastItemLists() {
+  io.emit('item-lists-updated', loadItemLists());
+}
+
 // Socket.io Real-time Logic
 io.on('connection', (socket) => {
   console.log(`User connected: ${socket.id} (transport: ${socket.conn.transport.name})`);
@@ -252,6 +306,8 @@ io.on('connection', (socket) => {
   
   const sims = db.prepare('SELECT id, name, data FROM simulations').all();
   socket.emit('simulations-updated', sims.map((s: any) => ({ ...s, data: JSON.parse(s.data) })));
+
+  socket.emit('item-lists-updated', loadItemLists());
 
   socket.on('update-grid', (payload: { roomCode?: string; updates?: Record<string, unknown>; bot?: boolean }) => {
     const roomCode = payload?.roomCode;
@@ -357,6 +413,40 @@ io.on('connection', (socket) => {
     db.prepare('DELETE FROM layouts WHERE id = ?').run(id);
     const allLayouts = db.prepare('SELECT id, name, data FROM layouts').all();
     io.emit('layouts-updated', allLayouts.map((l: any) => ({ ...l, data: JSON.parse(l.data) })));
+  });
+
+  socket.on('save-item-list', (payload: { name?: unknown; items?: unknown }) => {
+    const name = parseItemListName(payload?.name);
+    const items = parseItemListItems(payload?.items);
+    if (!name || !items) return;
+    const id = Math.random().toString(36).substring(2, 11);
+    db.prepare('INSERT INTO item_lists (id, name, items, updatedAt) VALUES (?, ?, ?, ?)').run(
+      id,
+      name,
+      JSON.stringify(items),
+      Date.now(),
+    );
+    broadcastItemLists();
+  });
+
+  socket.on('rename-item-list', (payload: { id?: unknown; name?: unknown }) => {
+    const id = typeof payload?.id === 'string' ? payload.id.trim() : '';
+    const name = parseItemListName(payload?.name);
+    if (!id || !name) return;
+    const existing = db.prepare('SELECT id FROM item_lists WHERE id = ?').get(id);
+    if (!existing) return;
+    db.prepare('UPDATE item_lists SET name = ?, updatedAt = ? WHERE id = ?').run(name, Date.now(), id);
+    broadcastItemLists();
+  });
+
+  socket.on('delete-item-list', (id: unknown) => {
+    if (!socketCanDelete(socket)) {
+      socket.emit('action-denied', { event: 'delete-item-list' });
+      return;
+    }
+    if (typeof id !== 'string' || !id.trim()) return;
+    db.prepare('DELETE FROM item_lists WHERE id = ?').run(id);
+    broadcastItemLists();
   });
 
   socket.on('delete-simulation', (id) => {

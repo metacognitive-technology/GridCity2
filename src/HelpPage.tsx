@@ -871,8 +871,11 @@ export default function HelpPage() {
                 vehicle cargo.
               </li>
               <li>
-                <strong>Quick Stock</strong> adds +20 of an item to every building that will accept
-                it (respecting per-item capacity).
+                Save the current items as a named <strong>standard item list</strong> in the
+                server-wide library. Using a list in a game adds any missing items and leaves
+                existing items unchanged. Check items and buildings, then Quick Stock adds a
+                chosen quantity (20, 40, or a custom whole number) of each checked item to each
+                checked building, up to remaining capacity.
               </li>
             </ul>
             <Sub>Factories &amp; recipes</Sub>

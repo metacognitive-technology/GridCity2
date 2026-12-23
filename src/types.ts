@@ -438,6 +438,14 @@ export interface ItemDef {
   emoji?: string;
 }
 
+/** Server-wide saved standard item list (shared across rooms). */
+export interface ItemList {
+  id: string;
+  name: string;
+  items: ItemDef[];
+  updatedAt?: number;
+}
+
 export interface Cargo {
   [itemId: string]: number;
 }
@@ -611,6 +619,12 @@ export interface EconomyState {
   itemDefs: ItemDef[];
   buildings: Record<string, BuildingConfig>; // key = anchorKey
   parkedTrailers?: Record<string, ParkedTrailer>;
+  /** Chosen standard item list for this game (library id). */
+  standardListId?: string | null;
+  /** Item ids checked for Quick Stock. */
+  quickStockItems?: string[];
+  /** Building keys checked for Quick Stock. */
+  quickStockBuildings?: string[];
   /** Building inventory / production / staffing badges (Logistics) */
   showInventoryLabels: boolean;
   /** Legacy combined cargo labels; kept for older rooms */
