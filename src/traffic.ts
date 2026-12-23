@@ -1,4 +1,5 @@
 import { LANE_OFFSET_UNIT, ROAD_INSET_2L, ROAD_INSET_4L, TILE_CENTER, TILE_PX } from './roadGeometry';
+import { wyeWorldPorts } from './railWye';
 import { TILE_CONNECTIONS, worldPorts } from './shared/roadPorts';
 
 export { TILE_CONNECTIONS };
@@ -36,6 +37,29 @@ const STRAIGHT_ROAD_TYPES = new Set([
 
 export function isRoadTile(type: string): boolean {
   return type.startsWith('road-') || type.startsWith('parking-');
+}
+
+/** Rail a train can be signaled on. Crossings use automatic flashers instead. */
+export function isRailTrackTile(type: string): boolean {
+  return type.startsWith('rail-') && type !== 'rail-road-crossing';
+}
+
+const RAIL_SIGNAL_PORTS: Record<string, number[]> = {
+  'rail-straight': [0, 2],
+  'rail-curve': [0, 3],
+  'rail-t': [0, 2, 3],
+  'rail-cross': [0, 1, 2, 3],
+  'rail-end': [2],
+  'rail-trestle': [0, 2],
+};
+
+/** One signal per travel heading. Lane is unused on rail. */
+export function railSignalSlots(tile: GridTile): { heading: number; lane: number }[] {
+  const wye = wyeWorldPorts(tile);
+  const local = wye ?? RAIL_SIGNAL_PORTS[tile.type];
+  if (!local) return [];
+  const ports = wye ? local : local.map(p => (p + (tile.rotation || 0) / 90) % 4);
+  return ports.map(port => ({ heading: port * 90, lane: 0 }));
 }
 
 export function isStraightRoadTile(type: string): boolean {
@@ -238,7 +262,7 @@ export function rawApproachProgressForLight(
   margin = 6,
 ): number {
   const h = normalizeHeading(light.heading);
-  const pos = getStoplightPosition(h, light.lane, 0);
+  const pos = light.rail ? getRailSignalPosition(h) : getStoplightPosition(h, light.lane, 0);
   if (h === 0) return (TILE_PX - pos.y - margin) / TILE_PX;
   if (h === 180) return (pos.y - margin) / TILE_PX;
   if (h === 90) return 0.5 + (pos.x - TILE_CENTER - margin) / TILE_PX;
@@ -269,6 +293,7 @@ export function vehicleBodyLength(type?: string): number {
 
 /** Lanes available for stoplight placement on a road tile */
 export function getAvailableLightSlots(tile: GridTile): { heading: number; lane: number }[] {
+  if (isRailTrackTile(tile.type)) return railSignalSlots(tile);
   const type = tile.type;
   const rot = tile.rotation;
   const ports = TILE_CONNECTIONS[type] || [];
@@ -328,8 +353,11 @@ export function detectLightSlotClick(
   let best: { heading: number; lane: number } | null = null;
   let bestDist = Infinity;
 
+  const rail = isRailTrackTile(tile.type);
   for (const slot of slots) {
-    const pos = getStoplightPosition(slot.heading, slot.lane, tile.rotation);
+    const pos = rail
+      ? getRailSignalPosition(slot.heading)
+      : getStoplightPosition(slot.heading, slot.lane, tile.rotation);
     const dx = relX - pos.x / 64;
     const dy = relY - pos.y / 64;
     const dist = dx * dx + dy * dy;
@@ -339,6 +367,19 @@ export function detectLightSlotClick(
     }
   }
   return bestDist < 0.12 ? best : null;
+}
+
+/**
+ * Rail signal beside the track, on the right of travel, near the exit edge.
+ * Tile-local pixels. Trains stop on this tile with the bumper short of the lamp.
+ */
+export function getRailSignalPosition(heading: number): { x: number; y: number } {
+  const h = normalizeHeading(heading);
+  const side = 16;
+  if (h === 0) return { x: TILE_CENTER + side, y: side };
+  if (h === 90) return { x: TILE_PX - side, y: TILE_CENTER + side };
+  if (h === 180) return { x: TILE_CENTER - side, y: TILE_PX - side };
+  return { x: side, y: TILE_CENTER - side };
 }
 
 /** Position of stoplight in tile-local pixels (0-64) */
@@ -375,7 +416,8 @@ export function getStopSignPosition(edgePort: number, _tileRotation = 0): { x: n
   }
 }
 
-export function cycleLightPhase(phase: TrafficLightPhase): TrafficLightPhase {
+export function cycleLightPhase(phase: TrafficLightPhase, rail = false): TrafficLightPhase {
+  if (rail) return phase === 'green' ? 'red' : 'green';
   if (phase === 'red') return 'green';
   if (phase === 'green') return 'yellow';
   return 'red';
@@ -393,7 +435,7 @@ export function advanceLightPhase(control: TrafficControl, now = Date.now()): Tr
   const elapsed = now - control.phaseStartedAt;
   const dur = phaseDurationMs(control, control.phase);
   if (elapsed < dur) return null;
-  const next = cycleLightPhase(control.phase);
+  const next = cycleLightPhase(control.phase, !!control.rail);
   return { ...control, phase: next, phaseStartedAt: now };
 }
 
@@ -413,7 +455,7 @@ export function coordinateLightGroup(
   groupId: string
 ): TrafficControl[] {
   const lights = controls.filter(c => c.kind === 'stoplight') as Extract<TrafficControl, { kind: 'stoplight' }>[];
-  const grouped = lights.filter(l => l.groupId === groupId);
+  const grouped = lights.filter(l => l.groupId === groupId && !l.rail);
   if (grouped.length < 2) return controls;
 
   const axes = [...new Set(grouped.map(l => headingAxis(l.heading)))];
@@ -737,14 +779,20 @@ function holdForTile(
   exitHeading?: number,
 ): LightHold | null {
   const light = findStoplightForVehicle(gridKey, vehicle.heading, vehicle.lane, traffic);
-  if (!light || !isRedOrYellow(light.phase)) return null;
+  if (!light) return null;
+  // Rail signals are red/green and bind trains only. Road signals never bind a train.
+  if (light.rail) {
+    if (vehicle.type !== 'train' || light.phase !== 'red') return null;
+  } else if (vehicle.type === 'train' || !isRedOrYellow(light.phase)) {
+    return null;
+  }
   const half = vehicleBodyLength(vehicle.type) / 2;
   const clearedAt = rawApproachProgressForLight(light, half);
   let stopAt = rawApproachProgressForLight(light, half + LIGHT_CLEARANCE_PX);
   const turning =
     exitHeading != null &&
     normalizeHeading(exitHeading) !== normalizeHeading(vehicle.heading);
-  if (tile && (isSignalJunction(tile) || turning)) {
+  if (!light.rail && tile && (isSignalJunction(tile) || turning)) {
     stopAt = Math.min(stopAt, junctionEntranceProgress(tile, vehicle));
   }
   return { stopAt, clearedAt };
@@ -785,7 +833,7 @@ export function maxProgressBeforeSignal(
   traffic: TrafficState,
   context?: SignalContext,
 ): number | null {
-  if (isEmergencyMode(vehicle) || vehicle.type === 'train') return null;
+  if (isEmergencyMode(vehicle)) return null;
   const key = `${vehicle.x},${vehicle.y}`;
   const limits: number[] = [];
   const here = holdForTile(vehicle, traffic, context?.tile, key, context?.exitHeading);
@@ -823,7 +871,7 @@ export function clampProgressForRedLight(
   traffic: TrafficState,
   context?: SignalContext,
 ): { progress: number; mustStop: boolean } {
-  if (isEmergencyMode(vehicle) || vehicle.type === 'train') {
+  if (isEmergencyMode(vehicle)) {
     return { progress: targetProgress, mustStop: false };
   }
   if (targetProgress <= vehicle.progress) return { progress: targetProgress, mustStop: false };
@@ -867,6 +915,25 @@ export function createStoplight(
   };
 }
 
+/** Red/green track signal. Trains stop; road traffic ignores it. */
+export function createRailSignal(gridKey: string, heading: number, id: number): TrafficControl {
+  const now = Date.now();
+  return {
+    kind: 'stoplight',
+    id,
+    gridKey,
+    heading: normalizeHeading(heading),
+    lane: 0,
+    phase: 'red',
+    manualOnly: false,
+    redMs: 5000,
+    yellowMs: 0,
+    greenMs: 5000,
+    phaseStartedAt: now,
+    rail: true,
+  };
+}
+
 export function normalizeTraffic(raw: Partial<TrafficState> | null | undefined): TrafficState {
   if (!raw) return { ...DEFAULT_TRAFFIC_STATE, controls: {} };
 
@@ -890,18 +957,24 @@ export function normalizeTraffic(raw: Partial<TrafficState> | null | undefined):
       const id =
         typeof c.id === 'number' && Number.isFinite(c.id) ? c.id : nextLightId++;
       nextLightId = Math.max(nextLightId, id + 1);
+      const rail = c.rail === true;
       const light: TrafficControl = {
         ...c,
         kind: 'stoplight',
         id,
         heading: normalizeHeading(c.heading ?? 0),
-        lane: typeof c.lane === 'number' ? c.lane : 1,
-        phase: c.phase === 'green' || c.phase === 'yellow' || c.phase === 'red' ? c.phase : 'red',
+        lane: rail ? 0 : typeof c.lane === 'number' ? c.lane : 1,
+        phase: rail
+          ? (c.phase === 'green' ? 'green' : 'red')
+          : c.phase === 'green' || c.phase === 'yellow' || c.phase === 'red'
+            ? c.phase
+            : 'red',
         manualOnly: !!c.manualOnly,
         redMs: typeof c.redMs === 'number' ? c.redMs : 5000,
-        yellowMs: typeof c.yellowMs === 'number' ? c.yellowMs : 2000,
+        yellowMs: rail ? 0 : typeof c.yellowMs === 'number' ? c.yellowMs : 2000,
         greenMs: typeof c.greenMs === 'number' ? c.greenMs : 5000,
         phaseStartedAt: typeof c.phaseStartedAt === 'number' ? c.phaseStartedAt : Date.now(),
+        rail: rail || undefined,
       };
       controls[trafficControlKey(light)] = light;
     }

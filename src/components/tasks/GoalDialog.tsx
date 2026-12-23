@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../../api';
 import { blockGridPointerEvents } from '../dockEvents';
-import type { GoalItem, ProjectItem, TaskItem } from './types';
+import { MultiSelectList } from './MultiSelectList';
+import { compareText, type GoalItem, type ProjectItem, type TaskItem } from './types';
 
 type Draft = {
   title: string;
@@ -31,11 +32,6 @@ function fromGoal(goal: GoalItem | null): Draft {
     projectIds: goal?.projectIds ? [...goal.projectIds] : [],
     taskIds: goal?.taskIds ? [...goal.taskIds] : [],
   };
-}
-
-function toggle(list: string[], id: string, on: boolean): string[] {
-  if (on) return list.includes(id) ? list : [...list, id];
-  return list.filter((item) => item !== id);
 }
 
 export function GoalDialog({
@@ -201,48 +197,29 @@ export function GoalDialog({
           rows={2}
           className="w-full mb-3 px-3 py-2 rounded-xl border border-slate-200"
         />
-        <fieldset className="mb-3">
-          <legend className="text-xs font-bold text-slate-500 mb-1">Projects</legend>
-          <div className="max-h-28 overflow-y-auto space-y-1 border border-slate-100 rounded-xl p-2">
-            {projects.length === 0 && <p className="text-xs text-slate-400">No projects yet.</p>}
-            {projects.map((project) => (
-              <label key={project.id} className="flex items-center gap-2 text-xs">
-                <input
-                  type="checkbox"
-                  data-testid="goal-project-option"
-                  data-project-id={project.id}
-                  checked={draft.projectIds.includes(project.id)}
-                  onChange={(e) => setDraft((prev) => ({
-                    ...prev,
-                    projectIds: toggle(prev.projectIds, project.id, e.target.checked),
-                  }))}
-                />
-                <span className="truncate">{project.name}</span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
-        <fieldset className="mb-3">
-          <legend className="text-xs font-bold text-slate-500 mb-1">Tasks</legend>
-          <div className="max-h-28 overflow-y-auto space-y-1 border border-slate-100 rounded-xl p-2">
-            {tasks.length === 0 && <p className="text-xs text-slate-400">No tasks yet.</p>}
-            {tasks.map((task) => (
-              <label key={task.id} className="flex items-center gap-2 text-xs">
-                <input
-                  type="checkbox"
-                  data-testid="goal-task-option"
-                  data-task-id={task.id}
-                  checked={draft.taskIds.includes(task.id)}
-                  onChange={(e) => setDraft((prev) => ({
-                    ...prev,
-                    taskIds: toggle(prev.taskIds, task.id, e.target.checked),
-                  }))}
-                />
-                <span className="truncate">{task.title}</span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
+        <MultiSelectList
+          legend="Projects"
+          empty="No projects yet."
+          listTestId="goal-project-list"
+          optionTestId="goal-project-option"
+          options={[...projects]
+            .sort((a, b) => compareText(a.name, b.name))
+            .map((project) => ({ id: project.id, label: project.name }))}
+          selected={draft.projectIds}
+          onChange={(projectIds) => setDraft((prev) => ({ ...prev, projectIds }))}
+        />
+        <MultiSelectList
+          legend="Tasks"
+          empty="No tasks yet."
+          listTestId="goal-task-list"
+          optionTestId="goal-task-option"
+          filterTestId="goal-task-filter"
+          options={[...tasks]
+            .sort((a, b) => compareText(a.title, b.title))
+            .map((task) => ({ id: task.id, label: task.title }))}
+          selected={draft.taskIds}
+          onChange={(taskIds) => setDraft((prev) => ({ ...prev, taskIds }))}
+        />
         {error && <p className="text-sm text-red-600 mb-3">{error}</p>}
         <div className="flex gap-2">
           <button type="submit" disabled={busy || !draft.title.trim()} data-testid="goal-save" className="flex-1 py-2 rounded-xl bg-blue-600 text-white text-sm font-bold disabled:opacity-50">

@@ -276,3 +276,68 @@ test('P2-05 player forbidden on goals and projects', async ({ request, baseURL }
     await player.dispose();
   }
 });
+
+test('task and project pickers are alphabetical', async ({ page, request }) => {
+  test.setTimeout(90_000);
+  await ensureAdmin(request);
+  const stamp = `az${Date.now()}`;
+  const taskTitles = [
+    `${stamp} zeta`,
+    `${stamp} Alpha`,
+    `${stamp} mango`,
+    `${stamp} item 10`,
+    `${stamp} item 2`,
+  ];
+  const projectNames = [`${stamp} Zebra`, `${stamp} apple`];
+  for (const title of taskTitles) await createTask(request, { title });
+  for (const name of projectNames) await createProject(request, name);
+
+  const labelsFor = async (testId: string) => {
+    const texts = await page.getByTestId(testId).evaluateAll((nodes) =>
+      nodes.map((node) => (node.parentElement?.textContent || '').trim()),
+    );
+    return texts.filter((text) => text.includes(stamp));
+  };
+
+  await openAdminTab(page, 'projects-tab');
+  await page.getByTestId('project-new').click();
+  await expect(page.getByTestId('project-dialog')).toBeVisible();
+  await expect(page.getByTestId('project-task-list')).toHaveAttribute('aria-multiselectable', 'true');
+  await expect(page.getByTestId('project-task-list')).toHaveCSS('overflow-y', 'scroll');
+  await expect.poll(() => labelsFor('project-task-option')).toEqual([
+    `${stamp} Alpha`,
+    `${stamp} item 2`,
+    `${stamp} item 10`,
+    `${stamp} mango`,
+    `${stamp} zeta`,
+  ]);
+  await page.getByTestId('project-dialog').getByRole('button', { name: 'Cancel' }).click();
+
+  await page.getByTestId('goals-tab').click();
+  await page.getByTestId('goal-new').click();
+  await expect(page.getByTestId('goal-dialog')).toBeVisible();
+  await expect(page.getByTestId('goal-project-list')).toHaveAttribute('aria-multiselectable', 'true');
+  await expect(page.getByTestId('goal-project-list')).toHaveCSS('overflow-y', 'scroll');
+  await expect(page.getByTestId('goal-task-list')).toHaveCSS('overflow-y', 'scroll');
+  await expect.poll(() => labelsFor('goal-task-option')).toEqual([
+    `${stamp} Alpha`,
+    `${stamp} item 2`,
+    `${stamp} item 10`,
+    `${stamp} mango`,
+    `${stamp} zeta`,
+  ]);
+  await expect.poll(() => labelsFor('goal-project-option')).toEqual([
+    `${stamp} apple`,
+    `${stamp} Zebra`,
+  ]);
+  await page.getByTestId('goal-dialog').getByRole('button', { name: 'Cancel' }).click();
+
+  await page.getByTestId('tasks-tab-mine').click();
+  await page.getByTestId('tasks-new').click();
+  await expect(page.getByTestId('task-dialog')).toBeVisible();
+  await page.getByTestId('task-more-details').click();
+  await expect.poll(() => labelsFor('task-project-option')).toEqual([
+    `${stamp} apple`,
+    `${stamp} Zebra`,
+  ]);
+});

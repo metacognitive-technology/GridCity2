@@ -3,6 +3,7 @@ import { TrafficControl, TrafficState } from '../types';
 import {
   edgePortLabel,
   getStopSignPosition,
+  getRailSignalPosition,
   getStoplightPosition,
   trafficControlKey,
 } from '../traffic';
@@ -97,11 +98,14 @@ export function TrafficOverlay({
           );
         }
 
-        const pos = getStoplightPosition(ctrl.heading, ctrl.lane, tileRotation);
+        const pos = ctrl.rail
+          ? getRailSignalPosition(ctrl.heading)
+          : getStoplightPosition(ctrl.heading, ctrl.lane, tileRotation);
         const radius = lightDiameter / 2;
         return (
           <div
             key={trafficControlKey(ctrl)}
+            data-testid={ctrl.rail ? `rail-signal-${ctrl.id}` : undefined}
             className={`absolute ${onLightClick ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'}`}
             style={{
               left: pos.x - radius,
@@ -109,7 +113,7 @@ export function TrafficOverlay({
               width: lightDiameter,
               height: lightDiameter,
             }}
-            title={`Light #${ctrl.id} — ${ctrl.phase}`}
+            title={ctrl.rail ? `Rail signal #${ctrl.id} — ${ctrl.phase}` : `Light #${ctrl.id} — ${ctrl.phase}`}
             onClick={onLightClick ? (e) => { e.stopPropagation(); onLightClick(ctrl, e); } : undefined}
           >
             {isSelected && (

@@ -89,6 +89,39 @@ const BUCKET_RANK: Record<DueBucket, number> = {
 
 const PRIORITY_RANK = { high: 0, medium: 1, low: 2 };
 
+/** Case-insensitive A–Z, with 2 before 10. */
+export function compareText(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
+}
+
+/** Every word in `keyword` must appear in `text`. Matching ignores case. */
+export function taskStatusLabel(status: string): string {
+  if (status === 'todo') return 'Started';
+  if (status === 'in_progress') return 'In progress';
+  if (status === 'blocked') return 'Waiting';
+  if (status === 'done') return 'Done';
+  if (status === 'cancelled') return 'Cancelled';
+  return status;
+}
+
+export function textMatchesKeyword(text: string, keyword: string): boolean {
+  const tokens = keyword.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  const haystack = text.toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
+/** Title, notes, assignee, and tags. An empty keyword matches every task. */
+export function taskMatchesKeyword(
+  task: Pick<TaskItem, 'title' | 'description' | 'assigneeName' | 'tags'>,
+  keyword: string,
+): boolean {
+  return textMatchesKeyword(
+    [task.title, task.description, task.assigneeName || 'Unassigned', ...(task.tags || [])].join('\n'),
+    keyword,
+  );
+}
+
 /** Overdue, today, soon, later by due date, then undated by priority. */
 export function sortMyTasks(tasks: TaskItem[]): TaskItem[] {
   return tasks.slice().sort((a, b) => {

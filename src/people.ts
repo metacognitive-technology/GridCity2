@@ -22,9 +22,12 @@ import type {
   Point,
   TrafficState,
   GridTile,
+  BusRideLeg,
 } from './types';
 import { isRoadTile, TILE_CONNECTIONS } from './traffic';
 import { ROAD_INSET_1L, ROAD_INSET_2L, ROAD_INSET_4L, TILE_PX } from './roadGeometry';
+import { RAILCAR_LENGTH, RAILCAR_OFFSET_BASE, RAILCAR_OFFSET_SPACING } from './vehicleShapes';
+import { busAcceptsRider, catalogBusRoutes, planBusJourney } from './busJourney';
 
 // PersonActivity / TravelPurpose used by travel helpers
 
@@ -544,19 +547,29 @@ export function walkPointOnRoad(
   const alongNS = next ? (moveDy > 0 ? 1 - curb : curb) : Math.max(curb, Math.min(1 - curb, ly));
   const alongEW = next ? (moveDx > 0 ? 1 - curb : curb) : Math.max(curb, Math.min(1 - curb, lx));
 
+  // No further tile: this is the stop. Stay on the curb already closer to the
+  // walker. Aiming at the tile center here flips that choice every step and
+  // walks them back and forth across the road.
+  const arriving = !next;
+  // Next cell is a building or lot, not another road. Step off the near curb.
+  // Aiming at the asphalt center here walks them across the lane the bus just
+  // entered, and the bus waits on that tile until they finish.
+  const leavingRoad = !!next && !cellIsRoad(grid, next.x, next.y);
   // Along a NS-only road: stay on east or west white strip
   if (nsRoad && !ewRoad) {
-    if (movingNS || Math.abs(moveDx) < 0.1) {
-      const side = lx < 0.5 ? 3 : 1;
+    const stepOff = leavingRoad && !movingNS;
+    if (arriving || movingNS || Math.abs(moveDx) < 0.1 || stepOff) {
+      const side = stepOff ? (moveDx >= 0 ? 1 : 3) : lx < 0.5 ? 3 : 1;
       return sidewalkPosition(tile.x, tile.y, side, 0.5, type);
     }
-    // Perpendicular: crossing to the other side
+    // Perpendicular onto another road: cross the street
     return { x: tile.x + 0.5, y: tile.y + 0.5 };
   }
   // Along an EW-only road: stay on north or south white strip
   if (ewRoad && !nsRoad) {
-    if (!movingNS || Math.abs(moveDy) < 0.1) {
-      const side = ly < 0.5 ? 0 : 2;
+    const stepOff = leavingRoad && movingNS;
+    if (arriving || !movingNS || Math.abs(moveDy) < 0.1 || stepOff) {
+      const side = stepOff ? (moveDy >= 0 ? 2 : 0) : ly < 0.5 ? 0 : 2;
       return sidewalkPosition(tile.x, tile.y, side, 0.5, type);
     }
     return { x: tile.x + 0.5, y: tile.y + 0.5 };
@@ -694,7 +707,8 @@ export function getPersonFacingHeading(
 
 /**
  * Resolve continuous map position for a person icon.
- * Always visible: inside home/building, walking, waiting outside, or riding a vehicle.
+ * Visible inside a home or building, while walking, and while waiting outside.
+ * Hidden while seated in a vehicle (driver or passenger) until they step off.
  */
 export function getPersonMapPlacement(
   person: Person,
@@ -715,17 +729,12 @@ export function getPersonMapPlacement(
 
   if (loc.kind === 'vehicle') {
     const v = vehicles[loc.vehicleId];
-    if (!v) {
-      const tile = personTilePos(person) || parseKey(person.homeKey) || { x: 0, y: 0 };
-      return { x: tile.x + 0.5, y: tile.y + 0.5, visible: true };
+    // Driver and passengers are shown by the D and P pills until they step off.
+    if (v) {
+      return { x: v.x + 0.5, y: v.y + 0.5, visible: false, inVehicle: true };
     }
-    // Sit on the vehicle so the occupant stays visible above the car sprite
-    return {
-      x: v.x + 0.5 + fan * 0.25,
-      y: v.y + 0.42 + vfan,
-      visible: true,
-      inVehicle: true,
-    };
+    const tile = personTilePos(person) || parseKey(person.homeKey) || { x: 0, y: 0 };
+    return { x: tile.x + 0.5, y: tile.y + 0.5, visible: false, inVehicle: true };
   }
 
   if (loc.kind === 'walking') {
@@ -803,6 +812,33 @@ export function getPersonMapPlacement(
 export function toOutdoorLocation(atKey: string, grid: GridData, stackIndex = 0): PersonLocation {
   const stand = outdoorStandPosition(atKey, grid, stackIndex);
   return { kind: 'outdoor', atKey, ox: stand.ox, oy: stand.oy };
+}
+
+/**
+ * Wait on one curb of a road tile. The curb is the sidewalk closer to fromX/fromY,
+ * so arriving at a two-sided bus stop does not send the person across the road.
+ */
+function roadCurbLocation(
+  atKey: string,
+  grid: GridData,
+  fromX: number,
+  fromY: number,
+): PersonLocation {
+  const p = parseKey(atKey) || { x: 0, y: 0 };
+  const sp = walkPointOnRoad(p, grid, fromX, fromY);
+  return { kind: 'outdoor', atKey, ox: sp.x - p.x, oy: sp.y - p.y };
+}
+
+function continuousPersonPoint(person: Person): { x: number; y: number } | null {
+  const loc = person.location;
+  if (loc.kind === 'walking') return { x: loc.x, y: loc.y };
+  if (loc.kind === 'outdoor' && typeof loc.ox === 'number' && typeof loc.oy === 'number') {
+    const t = parseKey(loc.atKey);
+    if (t) return { x: t.x + loc.ox, y: t.y + loc.oy };
+  }
+  const tile = personTilePos(person);
+  if (!tile) return null;
+  return { x: tile.x + 0.5, y: tile.y + 0.5 };
 }
 
 /** Integer tile of a person's logical place (for routing). */
@@ -964,11 +1000,24 @@ export function beginWalkTrip(
   const path = findPedestrianPath(from, to, grid, traffic);
   if (!path || path.length === 0) return null;
 
-  // Start on sidewalk of first tile
+  // Start on sidewalk of first tile, on the curb that faces the building
+  // the path steps off toward, so the walk does not cross the lanes.
   const first = path[0];
   let stand: { x: number; y: number };
   if (cellIsRoad(grid, first.x, first.y)) {
-    stand = walkPointOnRoad(first, grid, first.x + 0.5, first.y + 0.9, path[1]);
+    let fromX = first.x + 0.5;
+    let fromY = first.y + 0.9;
+    for (let i = 0; i < path.length - 1; i++) {
+      const a = path[i];
+      const b = path[i + 1];
+      if (!cellIsRoad(grid, a.x, a.y) || cellIsRoad(grid, b.x, b.y)) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      if (Math.abs(dx) >= Math.abs(dy) && dx !== 0) fromX = first.x + (dx > 0 ? 0.85 : 0.15);
+      else if (dy !== 0) fromY = first.y + (dy > 0 ? 0.85 : 0.15);
+      break;
+    }
+    stand = walkPointOnRoad(first, grid, fromX, fromY, path[1]);
   } else {
     stand = outdoorStandPosition(`${first.x},${first.y}`, grid);
   }
@@ -992,14 +1041,14 @@ export function beginWalkTrip(
 }
 
 /**
- * Advance a walking person one sim step (~2s). Speed ~0.35 tiles/tick ≈ walking pace.
+ * Advance a walking person one sim step (~2s). About 0.2 tiles per tick.
  */
 export function advanceWalkingPerson(
   person: Person,
   grid: GridData,
   traffic: TrafficState | null | undefined,
   now: number,
-  stepTiles = 0.4,
+  stepTiles = 0.2,
   buildings?: Record<string, BuildingConfig>,
 ): Person {
   if (person.location.kind !== 'walking') return person;
@@ -1109,9 +1158,20 @@ function finishWalkArrival(
     (intent?.leg === 'to-train-station' && person.busDropoffStop && walkedKey !== intent.viaKey)
   ) {
     const stop = intent.leg === 'to-bus-stop' ? intent.viaKey || walkedKey : walkedKey;
+    const arrived = person.location.kind === 'walking' ? person.location : null;
+    const stopPt = parseKey(stop);
+    const stand =
+      grid && stopPt
+        ? roadCurbLocation(
+            stop,
+            grid,
+            arrived?.x ?? stopPt.x + 0.5,
+            arrived?.y ?? stopPt.y + 0.5,
+          )
+        : ({ kind: 'outdoor' as const, atKey: stop });
     return {
       ...person,
-      location: grid ? toOutdoorLocation(stop, grid) : { kind: 'outdoor', atKey: stop },
+      location: stand,
       activity: 'waiting_bus',
       activityUntil: now + 180_000,
       busDropoffStop: intent.alightKey || person.busDropoffStop,
@@ -1122,15 +1182,28 @@ function finishWalkArrival(
     };
   }
 
-  // Reached the train station on foot — wait for a train.
+  // Reached the train station on foot — wait where they arrived, the way a bus rider
+  // stays on the curb they reached. The train's dwell boards them.
   if (intent?.leg === 'to-train-station') {
     const station = intent.viaKey || walkedKey;
+    const arrived = person.location.kind === 'walking' ? person.location : null;
+    const standKey = walkedKey || station;
+    const standPt = parseKey(standKey);
+    const onRoad = !!(grid && standPt && cellIsRoad(grid, standPt.x, standPt.y));
+    const location =
+      grid && standPt && arrived && onRoad
+        ? roadCurbLocation(standKey, grid, arrived.x, arrived.y)
+        : arrived && standPt
+          ? { kind: 'outdoor' as const, atKey: standKey, ox: arrived.x - standPt.x, oy: arrived.y - standPt.y }
+          : grid
+            ? toOutdoorLocation(station, grid)
+            : { kind: 'outdoor' as const, atKey: station };
     return {
       ...person,
-      location: grid ? toOutdoorLocation(station, grid) : { kind: 'outdoor', atKey: station },
+      location,
       activity: 'waiting_train',
-      activityUntil: now,
-      travelIntent: intent,
+      activityUntil: now + 180_000,
+      travelIntent: { ...intent, leg: 'to-train-station', viaKey: station },
     };
   }
 
@@ -1160,6 +1233,19 @@ export function personNearVehicle(person: Person, vehicle: Vehicle, maxDist = 2)
   const pos = personTilePos(person, { [vehicle.id]: vehicle });
   if (!pos) return false;
   return manh(Math.floor(pos.x), Math.floor(pos.y), Math.floor(vehicle.x), Math.floor(vehicle.y)) <= maxDist;
+}
+
+/** A bus serving this stop must enter the stop cell. People waiting there are not a hold. */
+function busClaimsStopCell(vehicle: Vehicle, tx: number, ty: number, grid: GridData): boolean {
+  if (vehicle.type !== 'bus') return false;
+  const key = `${tx},${ty}`;
+  const top = grid[key]?.[grid[key].length - 1];
+  if (!top || !isBusStopTile(top.type)) return false;
+  const dest = vehicle.destination;
+  const headingThere = !!dest && dest.x === tx && dest.y === ty;
+  const onRoute = (vehicle.busRoute || []).includes(key);
+  const sittingHere = Math.floor(vehicle.x) === tx && Math.floor(vehicle.y) === ty;
+  return headingThere || onRoute || sittingHere;
 }
 
 /**
@@ -1215,6 +1301,7 @@ export function shouldYieldToPedestrians(
 
     const tx = Math.floor(px);
     const ty = Math.floor(py);
+    if (busClaimsStopCell(vehicle, tx, ty, grid)) continue;
 
     // Same tile: always yield if pedestrian is on the roadway or crossing
     if (tx === vx && ty === vy && (crossing || onRoad)) {
@@ -1226,14 +1313,26 @@ export function shouldYieldToPedestrians(
       return true;
     }
 
-    // Close continuous proximity on road
+    // Close to the vehicle itself. The tile center reaches into the next tile,
+    // which held a robotaxi at the entry edge for someone standing a full tile ahead.
     if (onRoad || crossing) {
-      const cx = vx + 0.5;
-      const cy = vy + 0.5;
-      if (Math.hypot(px - cx, py - cy) < 0.7) return true;
+      const pose = vehicleProgressPoint(vehicle);
+      if (Math.hypot(px - pose.x, py - pose.y) < 0.7) return true;
     }
   }
   return false;
+}
+
+/** Tile-space pose. progress 0 is the entry edge and 1 is the exit edge. */
+function vehicleProgressPoint(vehicle: Vehicle): { x: number; y: number } {
+  const h = ((vehicle.heading % 360) + 360) % 360;
+  const p = Number.isFinite(vehicle.progress) ? vehicle.progress : 0.5;
+  const vx = Math.floor(vehicle.x);
+  const vy = Math.floor(vehicle.y);
+  if (h === 90) return { x: vx + p, y: vy + 0.5 };
+  if (h === 270) return { x: vx + (1 - p), y: vy + 0.5 };
+  if (h === 180) return { x: vx + 0.5, y: vy + p };
+  return { x: vx + 0.5, y: vy + (1 - p) };
 }
 
 // ─── City / simulation clock ───────────────────────────────────────────────
@@ -2813,17 +2912,70 @@ export function exchangeBusPassengers(
     next[id] = person;
   };
 
+  const plannedRoute = (p: Person): boolean =>
+    !!p.travelIntent?.busRouteId || p.travelIntent?.busRouteNumber != null;
+
+  const plannedDrop = (p: Person): string | undefined => {
+    if (p.travelIntent?.leg === 'to-train-station') return p.busDropoffStop;
+    return p.travelIntent?.alightKey || p.busDropoffStop;
+  };
+
   const alightHere = (p: Person): boolean => {
+    if (plannedRoute(p)) return plannedDrop(p) === here;
     const best = routeStopNearest(route, passengerAlightTarget(p));
     if (best) return best === here;
     return p.busDropoffStop === here || p.travelIntent?.alightKey === here;
+  };
+
+  const handoff = (p: Person, nextLeg: BusRideLeg, rest: BusRideLeg[]): Person => {
+    const intent = p.travelIntent!;
+    const atBoard = nextLeg.boardKey === here;
+    const train = intent.leg === 'to-train-station';
+    return {
+      ...p,
+      location: toOutdoorLocation(here, grid),
+      activity: atBoard ? 'waiting_bus' : 'commuting',
+      activityUntil: now + (atBoard ? 180_000 : 0),
+      busDropoffStop: nextLeg.alightKey,
+      taxiRideId: undefined,
+      travelIntent: train
+        ? {
+            ...intent,
+            busRouteId: nextLeg.routeId,
+            busRouteNumber: nextLeg.routeNumber,
+            busBoardStop: nextLeg.boardKey,
+            busTransfers: rest,
+          }
+        : {
+            purpose: intent.purpose,
+            destinationKey: intent.destinationKey,
+            transport: 'bus',
+            leg: atBoard ? 'bus-ride' : 'to-bus-stop',
+            viaKey: nextLeg.boardKey,
+            alightKey: nextLeg.alightKey,
+            busRouteId: nextLeg.routeId,
+            busRouteNumber: nextLeg.routeNumber,
+            busBoardStop: nextLeg.boardKey,
+            busTransfers: rest,
+          },
+    };
   };
 
   for (const pid of getPassengerIds(people, bus.id)) {
     const p = people[pid];
     if (!p || !alightHere(p)) continue;
     const intent = p.travelIntent;
+    const nextLeg = intent?.busTransfers?.[0];
+    if (nextLeg && intent) {
+      commit(pid, handoff(p, nextLeg, intent.busTransfers!.slice(1)));
+      continue;
+    }
     if (intent?.leg === 'to-train-station') {
+      const kept: PersonTravelIntent = { ...intent };
+      delete kept.busRouteId;
+      delete kept.busRouteNumber;
+      delete kept.busBoardStop;
+      delete kept.busTransfers;
       commit(pid, {
         ...p,
         location: toOutdoorLocation(here, grid),
@@ -2831,7 +2983,7 @@ export function exchangeBusPassengers(
         activityUntil: now,
         busDropoffStop: undefined,
         taxiRideId: undefined,
-        travelIntent: intent,
+        travelIntent: kept,
       });
       continue;
     }
@@ -2858,10 +3010,21 @@ export function exchangeBusPassengers(
   const candidates = Object.values(next)
     .filter(p => {
       if (!personWantsBus(p)) return false;
+      if (!busAcceptsRider(bus, p)) return false;
       const pos = personTilePos(p);
       if (!pos) return false;
       if (manh(Math.floor(pos.x), Math.floor(pos.y), stopPt.x, stopPt.y) > BUS_BOARD_RADIUS) {
         return false;
+      }
+      if (plannedRoute(p)) {
+        const boardAt =
+          p.travelIntent?.busBoardStop ||
+          (p.travelIntent?.leg === 'to-bus-stop' ? p.travelIntent.viaKey : undefined);
+        if (boardAt && boardAt !== here) return false;
+        const drop = plannedDrop(p);
+        if (!drop || drop === here) return false;
+        if (route.length > 0 && !route.includes(drop)) return false;
+        return true;
       }
       const best = routeStopNearest(route, passengerAlightTarget(p));
       // Already at the closest stop this bus visits — wait for a useful ride.
@@ -2875,12 +3038,14 @@ export function exchangeBusPassengers(
     if (canBoardAsPassenger(p, bus, next)) continue;
     const intent = p.travelIntent;
     const keepTrain = intent?.leg === 'to-train-station';
-    const dropoff =
-      routeStopNearest(route, passengerAlightTarget(p)) ||
-      p.busDropoffStop ||
-      intent?.alightKey ||
-      route.find(k => k !== here) ||
-      here;
+    const routed = plannedRoute(p);
+    const dropoff = routed
+      ? plannedDrop(p) || here
+      : routeStopNearest(route, passengerAlightTarget(p)) ||
+        p.busDropoffStop ||
+        intent?.alightKey ||
+        route.find(k => k !== here) ||
+        here;
     if (dropoff === here) continue;
     commit(p.id, {
       ...p,
@@ -2898,6 +3063,10 @@ export function exchangeBusPassengers(
             leg: 'bus-ride',
             viaKey: here,
             alightKey: dropoff,
+            busRouteId: intent?.busRouteId,
+            busRouteNumber: intent?.busRouteNumber,
+            busBoardStop: intent?.busBoardStop || here,
+            busTransfers: intent?.busTransfers,
           },
     });
     aboard += 1;
@@ -2957,32 +3126,200 @@ function nearestRailKey(anchor: string, grid: GridData): string | null {
   return best?.key ?? null;
 }
 
+function stepOfHeading(heading: number): { dx: number; dy: number } {
+  const h = ((Math.round(heading / 90) % 4) + 4) % 4;
+  if (h === 1) return { dx: 1, dy: 0 };
+  if (h === 2) return { dx: 0, dy: 1 };
+  if (h === 3) return { dx: -1, dy: 0 };
+  return { dx: 0, dy: -1 };
+}
+
+function cellHasRail(grid: GridData, x: number, y: number): boolean {
+  const tiles = grid[`${x},${y}`];
+  return !!tiles?.some(t => t.type.startsWith('rail'));
+}
+
+/**
+ * Pixels the first passenger car's center sits behind the locomotive center.
+ * Null when the consist has no passenger car — the engine then stops on the
+ * stop tile itself.
+ */
+export function firstPassengerCarPullPx(railcars: Vehicle['railcars']): number | null {
+  if (!railcars?.length) return null;
+  const i = railcars.indexOf('passenger');
+  if (i < 0) return null;
+  return RAILCAR_OFFSET_BASE + i * RAILCAR_OFFSET_SPACING + RAILCAR_LENGTH / 2;
+}
+
+export interface TrainPlatformHalt {
+  stopX: number;
+  stopY: number;
+  x: number;
+  y: number;
+  /** Progress on the halt cell. The first passenger car is then centered on the stop tile. */
+  progress: number;
+}
+
+/**
+ * Locomotive pose that puts the first passenger car on the rail tile beside
+ * the station. The engine has to leave that stop tile: the car rides behind it.
+ * Null when there is no passenger car, or the track does not continue far
+ * enough to pull the car onto the deck.
+ */
+export function trainPlatformHalt(v: Vehicle, anchor: string, grid: GridData): TrainPlatformHalt | null {
+  const pull = firstPassengerCarPullPx(v.railcars);
+  if (pull == null) return null;
+  const railKey = nearestRailKey(anchor, grid);
+  const rail = railKey ? parseKey(railKey) : null;
+  if (!rail) return null;
+  const along = 0.5 + pull / TILE_PX;
+  const cellsAhead = Math.floor(along);
+  const progress = along - cellsAhead;
+  const step = stepOfHeading(v.heading);
+  for (let i = 1; i <= cellsAhead; i++) {
+    if (!cellHasRail(grid, rail.x + step.dx * i, rail.y + step.dy * i)) return null;
+  }
+  return {
+    stopX: rail.x,
+    stopY: rail.y,
+    x: rail.x + step.dx * cellsAhead,
+    y: rail.y + step.dy * cellsAhead,
+    progress,
+  };
+}
+
+/** True once the locomotive has reached the pose that lines the first passenger car up with the deck. */
+export function trainPlatformAligned(v: Vehicle, anchor: string, grid: GridData): boolean {
+  const halt = trainPlatformHalt(v, anchor, grid);
+  if (!halt) return trainAtStation(v, anchor, grid);
+  return v.x === halt.x && v.y === halt.y && v.progress + 1e-3 >= halt.progress;
+}
+
+function engineOnPlatformPull(v: Vehicle, anchor: string, grid: GridData): boolean {
+  const halt = trainPlatformHalt(v, anchor, grid);
+  if (!halt) return false;
+  const step = stepOfHeading(v.heading);
+  const along = step.dx !== 0 ? (v.x - halt.stopX) / step.dx : (v.y - halt.stopY) / step.dy;
+  const cross = step.dx !== 0 ? v.y - halt.stopY : v.x - halt.stopX;
+  if (cross !== 0 || !Number.isFinite(along)) return false;
+  const cellsAhead = Math.round((halt.x - halt.stopX) * step.dx + (halt.y - halt.stopY) * step.dy);
+  return along >= 0 && along <= cellsAhead + 1e-6;
+}
+
 function trainAtStation(v: Vehicle, anchor: string, grid: GridData): boolean {
   if (stationCells(anchor, grid).some(c => manh(v.x, v.y, c.x, c.y) <= 1)) return true;
   const rail = nearestRailKey(anchor, grid);
-  return !!rail && vehicleNearKey(v, rail, 0);
+  if (rail && vehicleNearKey(v, rail, 0)) return true;
+  // The engine stops on the next tile so the first passenger car can sit on the stop tile.
+  return engineOnPlatformPull(v, anchor, grid);
 }
 
-function findTrainNearStation(
-  anchor: string,
-  vehicles: Record<string, Vehicle>,
-  grid: GridData,
-): Vehicle | null {
-  let best: Vehicle | null = null;
+/** How long a train sits at each station while people board and step off. */
+export const TRAIN_STATION_DWELL_MS = 4000;
+
+/** Station the train is beside, or null when it is out on the line. */
+export function trainStationAnchorAt(v: Vehicle, grid: GridData): string | null {
+  if (v.type !== 'train') return null;
+  let best: string | null = null;
   let bestD = 99;
-  for (const v of Object.values(vehicles)) {
-    if (v.type !== 'train') continue;
+  for (const anchor of listTrainStationAnchors(grid)) {
+    if (!trainAtStation(v, anchor, grid)) continue;
     let d = 99;
     for (const c of stationCells(anchor, grid)) d = Math.min(d, manh(v.x, v.y, c.x, c.y));
     const rail = nearestRailKey(anchor, grid);
     const rp = rail ? parseKey(rail) : null;
     if (rp) d = Math.min(d, manh(v.x, v.y, rp.x, rp.y));
-    if (d <= 2 && d < bestD) {
-      best = v;
+    if (d < bestD) {
       bestD = d;
+      best = anchor;
     }
   }
   return best;
+}
+
+/**
+ * Board and alight only while the train is at this station.
+ * Riders with a train-ride trip step off when this station is their alight stop.
+ * People waiting at the station board if a seat is free. Same map when nobody moves.
+ */
+export function exchangeTrainPassengers(
+  people: Record<string, Person>,
+  train: Vehicle,
+  anchor: string,
+  grid: GridData,
+  now: number,
+): Record<string, Person> {
+  if (train.type !== 'train' || !anchor) return people;
+  if (!trainAtStation(train, anchor, grid)) return people;
+
+  let next = people;
+  let changed = false;
+  const commit = (id: string, person: Person) => {
+    if (!changed) {
+      next = { ...people };
+      changed = true;
+    }
+    next[id] = person;
+  };
+
+  for (const pid of getPassengerIds(people, train.id)) {
+    const p = people[pid];
+    if (!p || p.location.kind !== 'vehicle') continue;
+    const intent = p.travelIntent;
+    if (!intent || intent.leg !== 'train-ride' || intent.alightKey !== anchor) continue;
+    commit(pid, {
+      ...p,
+      location: toOutdoorLocation(anchor, grid),
+      activity: 'commuting',
+      activityUntil: now,
+      taxiRideId: undefined,
+      travelIntent: {
+        purpose: intent.purpose,
+        destinationKey: intent.destinationKey,
+        leg: 'from-train',
+        transport: 'auto',
+      },
+    });
+  }
+
+  for (const p of Object.values(next)) {
+    if (p.location.kind === 'vehicle') continue;
+    const intent = p.travelIntent;
+    if (!intent) continue;
+    const waitingHere =
+      (p.activity === 'waiting_train' || intent.leg === 'to-train-station') &&
+      (intent.viaKey || intent.destinationKey) === anchor &&
+      personAtAnchor(p, anchor, grid);
+    if (!waitingHere) continue;
+    // Same rule as a bus: do not board a vehicle whose best stop is the one
+    // they are already standing at. The train is not sent to their station.
+    let alight = intent.alightKey;
+    if (!alight && intent.destinationKey) {
+      const dest = parseKey(intent.destinationKey);
+      const anchors = listTrainStationAnchors(grid);
+      if (dest) alight = nearestStationAnchor(dest, anchors, grid) || undefined;
+    }
+    if (!alight || alight === anchor) continue;
+    const seated = { ...train, passengerIds: getPassengerIds(next, train.id) };
+    if (canBoardAsPassenger(p, seated, next) !== null) continue;
+    commit(p.id, {
+      ...p,
+      location: { kind: 'vehicle', vehicleId: train.id, seat: 'passenger' },
+      activity: intent.purpose === 'care' ? 'seeking_care' : 'commuting',
+      activityUntil: now + 60_000,
+      taxiRideId: undefined,
+      travelIntent: {
+        ...intent,
+        leg: 'train-ride',
+        transport: 'train',
+        viaKey: anchor,
+        alightKey: alight,
+        pickupVehicleId: undefined,
+      },
+    });
+  }
+
+  return next;
 }
 
 function modeFromPerson(p: Person, intent: PersonTravelIntent): TravelPreference | null {
@@ -3014,7 +3351,7 @@ function walkToPlace(
     return {
       person: {
         ...p,
-        location: toOutdoorLocation(currentPlaceKey(p), ctx.grid),
+        location: standOffRoadway(p, ctx.grid),
         activity: 'idle',
         activityUntil: now + 15_000,
         travelIntent: intent,
@@ -3106,90 +3443,67 @@ function requestRobotaxi(
 }
 
 /**
- * Walk to the nearest stop, wait, and leave the drop-off stop on the person.
- * Returns null when a bus ride would not move them closer.
+ * Stand when a walk cannot start. A road tile uses the curb so an idle person
+ * is not left in the lane, where they hold every robotaxi that comes by.
  */
-function beginBusTrip(
+function standOffRoadway(p: Person, grid: GridData): PersonLocation {
+  const key = currentPlaceKey(p);
+  const pt = parseKey(key);
+  if (!pt || !cellIsRoad(grid, pt.x, pt.y)) return toOutdoorLocation(key, grid);
+  const loc = p.location;
+  const fromX = loc.kind === 'outdoor' && loc.atKey === key ? pt.x + (loc.ox ?? 0.5) : pt.x + 0.2;
+  const fromY = loc.kind === 'outdoor' && loc.atKey === key ? pt.y + (loc.oy ?? 0.5) : pt.y + 0.2;
+  const sp = walkPointOnRoad(pt, grid, fromX, fromY);
+  if (!isOnRoadAsphalt(grid, sp.x, sp.y)) {
+    return { kind: 'outdoor', atKey: key, ox: sp.x - pt.x, oy: sp.y - pt.y };
+  }
+  const type = topTile(grid, key)?.type;
+  const curb = sidewalkPosition(pt.x, pt.y, 3, 0.5, type);
+  return { kind: 'outdoor', atKey: key, ox: curb.x - pt.x, oy: curb.y - pt.y };
+}
+
+/** Walk to a chosen stop, or wait there for the bus that serves the planned route. */
+function approachBusStop(
   p: Person,
   intent: PersonTravelIntent,
+  board: string,
+  alight: string,
   now: number,
   ctx: SimCtx,
 ): PeopleSimPatch | null {
-  const stops = listBusStopKeys(ctx.grid);
-  if (!stops.length) return null;
   const from = personTilePos(p, ctx.vehicles);
-  if (!from) return null;
-  const trainAccess = intent.leg === 'to-train-station' && !!intent.viaKey;
-  const alightOrigin = parseKey(trainAccess ? intent.viaKey! : intent.destinationKey);
-  if (!alightOrigin) return null;
-  const board = nearestKeyToPoint(from, stops);
-  const alight = nearestKeyToPoint(alightOrigin, stops);
-  if (!board || !alight || board === alight) return null;
   const boardPt = parseKey(board);
-  if (!boardPt) return null;
+  if (!from || !boardPt) return null;
+  const train = intent.leg === 'to-train-station';
   const atBoard = manh(from.x, from.y, boardPt.x, boardPt.y) <= 1;
-
-  if (trainAccess) {
-    const nextIntent: PersonTravelIntent = { ...intent, leg: 'to-train-station' };
-    if (atBoard) {
-      return {
-        person: {
-          ...p,
-          location: toOutdoorLocation(board, ctx.grid),
-          activity: 'waiting_bus',
-          activityUntil: now + 180_000,
-          busDropoffStop: alight,
-          travelIntent: nextIntent,
-          taxiRideId: undefined,
-        },
-      };
-    }
-    const walker = beginWalkTrip(
-      p,
-      { ...intent, destinationKey: board, transport: 'walk' },
-      ctx.grid,
-      ctx.traffic,
-      ctx.vehicles,
-      now,
-    );
-    if (!walker) return null;
-    return {
-      person: {
-        ...walker,
-        busDropoffStop: alight,
-        travelIntent: nextIntent,
-        location:
-          walker.location.kind === 'walking'
-            ? { ...walker.location, destKey: board }
-            : walker.location,
-      },
-    };
-  }
-
-  const busIntent: PersonTravelIntent = {
-    purpose: intent.purpose,
-    destinationKey: intent.destinationKey,
-    transport: 'bus',
-    leg: 'to-bus-stop',
-    viaKey: board,
-    alightKey: alight,
-  };
+  const waitingIntent: PersonTravelIntent = train
+    ? intent
+    : { ...intent, leg: 'bus-ride', viaKey: board, alightKey: alight, busBoardStop: board };
   if (atBoard) {
+    const here = continuousPersonPoint(p);
     return {
       person: {
         ...p,
-        location: toOutdoorLocation(board, ctx.grid),
+        location: roadCurbLocation(
+          board,
+          ctx.grid,
+          here?.x ?? boardPt.x + 0.5,
+          here?.y ?? boardPt.y + 0.5,
+        ),
         activity: 'waiting_bus',
         activityUntil: now + 180_000,
         busDropoffStop: alight,
-        travelIntent: { ...busIntent, leg: 'bus-ride' },
+        travelIntent: waitingIntent,
         taxiRideId: undefined,
       },
     };
   }
+  const walkIntent: PersonTravelIntent = train
+    ? intent
+    : { ...intent, leg: 'to-bus-stop', viaKey: board, alightKey: alight, busBoardStop: board };
   const walker = beginWalkTrip(
     p,
-    { ...busIntent, destinationKey: board, transport: 'walk' },
+    { ...walkIntent, destinationKey: board, transport: 'walk' },
     ctx.grid,
     ctx.traffic,
     ctx.vehicles,
@@ -3200,7 +3514,7 @@ function beginBusTrip(
     person: {
       ...walker,
       busDropoffStop: alight,
-      travelIntent: busIntent,
+      travelIntent: walkIntent,
       location:
         walker.location.kind === 'walking'
           ? { ...walker.location, destKey: board }
@@ -3209,6 +3523,80 @@ function beginBusTrip(
   };
 }
 
+/**
+ * Pick a numbered route when the station has published any, otherwise the nearest
+ * stop on the map. Returns null when a bus ride would not move them closer.
+ */
+function beginBusTrip(
+  p: Person,
+  intent: PersonTravelIntent,
+  now: number,
+  ctx: SimCtx,
+): PeopleSimPatch | null {
+  const from = personTilePos(p, ctx.vehicles);
+  if (!from) return null;
+  const trainAccess = intent.leg === 'to-train-station' && !!intent.viaKey;
+  const catalog = catalogBusRoutes(ctx.buildings);
+  const plannedBoard = intent.busBoardStop || (intent.leg === 'to-bus-stop' ? intent.viaKey : undefined);
+  const plannedAlight = trainAccess ? p.busDropoffStop : intent.alightKey;
+  const plannedId = intent.busRouteId;
+  if (plannedId && plannedBoard && plannedAlight) {
+    const still =
+      catalog.length === 0 ||
+      catalog.some(r => r.id === plannedId && r.stops.includes(plannedBoard) && r.stops.includes(plannedAlight));
+    if (still) return approachBusStop(p, intent, plannedBoard, plannedAlight, now, ctx);
+  }
+
+  if (catalog.length > 0) {
+    const targetKey = trainAccess ? intent.viaKey! : intent.destinationKey;
+    const plan = planBusJourney(from, targetKey, catalog);
+    if (!plan || plan.length === 0) return null;
+    const [first, ...rest] = plan;
+    const nextIntent: PersonTravelIntent = trainAccess
+      ? {
+          ...intent,
+          leg: 'to-train-station',
+          busRouteId: first.routeId,
+          busRouteNumber: first.routeNumber,
+          busBoardStop: first.boardKey,
+          busTransfers: rest,
+        }
+      : {
+          purpose: intent.purpose,
+          destinationKey: intent.destinationKey,
+          transport: 'bus',
+          leg: 'to-bus-stop',
+          viaKey: first.boardKey,
+          alightKey: first.alightKey,
+          busRouteId: first.routeId,
+          busRouteNumber: first.routeNumber,
+          busBoardStop: first.boardKey,
+          busTransfers: rest,
+        };
+    return approachBusStop(p, nextIntent, first.boardKey, first.alightKey, now, ctx);
+  }
+
+  const stops = listBusStopKeys(ctx.grid);
+  if (!stops.length) return null;
+  const alightOrigin = parseKey(trainAccess ? intent.viaKey! : intent.destinationKey);
+  if (!alightOrigin) return null;
+  const board = nearestKeyToPoint(from, stops);
+  const alight = nearestKeyToPoint(alightOrigin, stops);
+  if (!board || !alight || board === alight) return null;
+  const nextIntent: PersonTravelIntent = trainAccess
+    ? { ...intent, leg: 'to-train-station' }
+    : {
+        purpose: intent.purpose,
+        destinationKey: intent.destinationKey,
+        transport: 'bus',
+        leg: 'to-bus-stop',
+        viaKey: board,
+        alightKey: alight,
+      };
+  return approachBusStop(p, nextIntent, board, alight, now, ctx);
+}
+
+/** Stand at the boarding station. The train dwell boards them; this does not move the train. */
 function boardOrWaitForTrain(
   p: Person,
   intent: PersonTravelIntent,
@@ -3217,36 +3605,16 @@ function boardOrWaitForTrain(
 ): PeopleSimPatch {
   const station = intent.viaKey || intent.destinationKey;
   const alight = intent.alightKey || station;
-  const train = findTrainNearStation(station, ctx.vehicles, ctx.grid);
-  if (train && canBoardAsPassenger(p, train, ctx.people) === null) {
-    const rail = nearestRailKey(alight, ctx.grid);
-    const destPt = rail ? parseKey(rail) : null;
-    return {
-      person: {
-        ...p,
-        location: { kind: 'vehicle', vehicleId: train.id, seat: 'passenger' },
-        activity: intent.purpose === 'care' ? 'seeking_care' : 'commuting',
-        activityUntil: now + 60_000,
-        travelIntent: {
-          ...intent,
-          leg: 'train-ride',
-          transport: 'train',
-          viaKey: station,
-          alightKey: alight,
-          pickupVehicleId: undefined,
-        },
-        taxiRideId: undefined,
-      },
-      vehicleDestination:
-        destPt && !train.manualOverride ? { vehicleId: train.id, dest: destPt } : undefined,
-    };
-  }
+  const already =
+    p.activity === 'waiting_train' &&
+    (p.location.kind === 'outdoor' || p.location.kind === 'tile') &&
+    personAtAnchor(p, station, ctx.grid, ctx.vehicles);
   return {
     person: {
       ...p,
-      location: toOutdoorLocation(station, ctx.grid),
+      location: already ? p.location : toOutdoorLocation(station, ctx.grid),
       activity: 'waiting_train',
-      activityUntil: now + 20_000,
+      activityUntil: now + 180_000,
       travelIntent: { ...intent, leg: 'to-train-station', viaKey: station, alightKey: alight },
     },
   };
@@ -3262,6 +3630,11 @@ function beginEgress(p: Person, intent: PersonTravelIntent, now: number, ctx: Si
   };
   if (isAtTravelDestination(p, intent.destinationKey) && p.location.kind !== 'vehicle') {
     return arrivedFromTrip(p, clean, now, ctx);
+  }
+  // Stepped off at the station nearest the destination. Walk the rest of the way.
+  // Keep the from-train leg so a train preference does not board another train.
+  if (intent.leg === 'from-train') {
+    return walkToPlace(p, clean, intent.destinationKey, now, ctx);
   }
   const dist = personDistToKey(p, intent.destinationKey, ctx.vehicles);
   const car = findOwnedCar(p, ctx.vehicles, ctx.people);
@@ -3292,23 +3665,16 @@ function beginEgress(p: Person, intent: PersonTravelIntent, now: number, ctx: Si
   return walkToPlace(p, clean, intent.destinationKey, now, ctx);
 }
 
-/** Reach intent.viaKey by car, bus, taxi, or on foot. Does not board a train. */
+/** Walk to the boarding station and wait. Does not board a train or take another mode. */
 function accessToStation(p: Person, intent: PersonTravelIntent, now: number, ctx: SimCtx): PeopleSimPatch {
   const station = intent.viaKey || intent.destinationKey;
-  const kept: PersonTravelIntent = { ...intent, leg: 'to-train-station', viaKey: station };
-  const car = findOwnedCar(p, ctx.vehicles, ctx.people);
-  if (car && canBoardAsDriver(p, car, ctx.people) === null) {
-    const carIntent: PersonTravelIntent = { ...kept, transport: 'car' };
-    if (personNearVehicle(p, car, 2)) return boardOwnedCarAndDrive(p, car, carIntent, now, ctx);
-    const toCar = walkToOwnedCar(p, car, carIntent, now, ctx);
-    if (toCar) return toCar;
-  }
-  const bus = beginBusTrip(p, kept, now, ctx);
-  if (bus) return bus;
-  if (findIdleTaxi(ctx.buildings, ctx.vehicles, ctx.people)) {
-    return requestRobotaxi(p, { ...kept, transport: 'taxi' }, now, ctx, station);
-  }
-  return walkToPlace(p, { ...kept, transport: 'train' }, station, now, ctx);
+  const kept: PersonTravelIntent = {
+    ...intent,
+    transport: 'train',
+    leg: 'to-train-station',
+    viaKey: station,
+  };
+  return walkToPlace(p, kept, station, now, ctx);
 }
 
 function beginTrainTrip(p: Person, intent: PersonTravelIntent, now: number, ctx: SimCtx): PeopleSimPatch {
@@ -3615,7 +3981,7 @@ function beginTravel(
   return {
     person: {
       ...p,
-      location: outdoorWait,
+      location: standOffRoadway(p, ctx.grid),
       activity: p.location.kind === 'home' ? 'home' : 'idle',
       activityUntil: now + 15_000 + Math.random() * 15_000,
       travelIntent: intent,
@@ -3657,7 +4023,7 @@ export function simulatePersonStep(
 
   // Advance walking every tick (not gated by activityUntil)
   if (p.location.kind === 'walking' || p.activity === 'walking') {
-    const walked = advanceWalkingPerson(p, ctx.grid, ctx.traffic, now, 0.45, ctx.buildings);
+    const walked = advanceWalkingPerson(p, ctx.grid, ctx.traffic, now, 0.225, ctx.buildings);
     // Reached the owned car this step — board and drive immediately
     if (
       walked.location.kind !== 'walking' &&
@@ -3668,12 +4034,9 @@ export function simulatePersonStep(
     return { person: walked };
   }
 
-  // Pending user/AI trip (Go To Work / Go Home / pickup) — start immediately
-  if (p.activity === 'waiting_train' && p.travelIntent) {
-    return boardOrWaitForTrain(p, p.travelIntent, now, ctx);
-  }
-
-  if (p.activity === 'waiting_bus') {
+  // Pending user/AI trip (Go To Work / Go Home / pickup) — start immediately.
+  // Train riders wait in place the way bus riders do. The vehicle dwell boards them.
+  if (p.activity === 'waiting_train' || p.activity === 'waiting_bus') {
     if (p.activityUntil && now < p.activityUntil) return { person: p };
     return { person: { ...p, activityUntil: now + 60_000 } };
   }
@@ -3808,24 +4171,8 @@ export function simulatePersonStep(
       return { person: { ...p, activity: 'commuting', activityUntil: now + 10_000 } };
     }
 
-    // Leave the train at the station nearest the final destination, then continue.
-    if (leg === 'train-ride' && v?.type === 'train' && intent?.alightKey) {
-      if (trainAtStation(v, intent.alightKey, ctx.grid)) {
-        const dropped: Person = {
-          ...p,
-          location: toOutdoorLocation(intent.alightKey, ctx.grid),
-          activity: 'commuting',
-          activityUntil: now,
-          taxiRideId: undefined,
-          travelIntent: {
-            purpose: intent.purpose,
-            destinationKey: intent.destinationKey,
-            leg: 'from-train',
-            transport: 'auto',
-          },
-        };
-        return beginTravel(dropped, dropped.travelIntent, now, ctx);
-      }
+    // Stay aboard until the train dwells at the alight station and the exchange steps them off.
+    if (leg === 'train-ride' && v?.type === 'train') {
       return { person: { ...p, activity: 'commuting', activityUntil: now + 10_000 } };
     }
 
@@ -4051,7 +4398,8 @@ function vehicleMayBeForcedMoving(v: Vehicle, now = Date.now()): boolean {
     v.trafficStopReason === 'stop-sign' ||
     v.trafficStopReason === 'yield' ||
     v.trafficStopReason === 'vehicle' ||
-    v.trafficStopReason === 'pedestrian'
+    v.trafficStopReason === 'pedestrian' ||
+    v.trafficStopReason === 'crossing'
   ) {
     return false;
   }
@@ -4080,7 +4428,8 @@ function applyVehicleDestination(
   const blockedBySignal =
     (v.trafficStopUntil != null && now < v.trafficStopUntil) ||
     v.trafficStopReason === 'stoplight' ||
-    v.trafficStopReason === 'stop-sign';
+    v.trafficStopReason === 'stop-sign' ||
+    v.trafficStopReason === 'crossing';
   if (!blockedBySignal) {
     next.isMoving = true;
   }
@@ -4213,7 +4562,15 @@ function processTaxiRides(
 
       if (ride.phase === 'to_dropoff') {
         const dropRadius = passenger.travelIntent?.leg === 'to-train-station' ? 3 : 2;
-        if (vehicleNearKey(taxi, ride.destinationKey, dropRadius)) {
+        // The taxi is dispatched to the nearest road, which can be 3 tiles from a
+        // building behind a rail corridor. Arriving there is the drop-off: waiting
+        // to get within 2 tiles of the building leaves the passenger aboard forever.
+        const routePt = taxiRoutePoint(ride.destinationKey, grid);
+        const atDropRoad =
+          !!routePt &&
+          Math.floor(taxi.x) === routePt.x &&
+          Math.floor(taxi.y) === routePt.y;
+        if (vehicleNearKey(taxi, ride.destinationKey, dropRadius) || atDropRoad) {
           // Train access: the taxi only covers the ride to the station.
           if (passenger.travelIntent?.leg === 'to-train-station') {
             const station = passenger.travelIntent.viaKey || ride.destinationKey;

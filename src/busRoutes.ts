@@ -19,50 +19,83 @@ function sameStops(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((s, i) => s === b[i]);
 }
 
-/**
- * Routes stored on a station. A legacy single `busRoute` becomes Route 1
- * with a stable id so repeated normalizes do not mint a new route.
- */
-export function busRoutesOf(cfg: BuildingConfig): BusRoute[] {
-  const raw = Array.isArray(cfg.busRoutes) ? cfg.busRoutes : [];
+/** Positive route numbers the station may publish. */
+export const BUS_ROUTE_NUMBER_MAX = 999;
+
+function usableRouteNumber(value: unknown): number | null {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+  if (!Number.isInteger(n) || n < 1 || n > BUS_ROUTE_NUMBER_MAX) return null;
+  return n;
+}
+
+function takeNumber(requested: unknown, used: Set<number>): number {
+  const wanted = usableRouteNumber(requested);
+  if (wanted != null && !used.has(wanted)) {
+    used.add(wanted);
+    return wanted;
+  }
+  let n = 1;
+  while (used.has(n)) n += 1;
+  used.add(n);
+  return n;
+}
+
+function nextFreeNumber(used: Set<number>): number {
+  let n = 1;
+  while (used.has(n)) n += 1;
+  return n;
+}
+
+type RouteDraft = {
+  id?: string;
+  name?: string;
+  number?: number;
+  stops?: string[];
+};
+
+function normalizeRouteList(anchor: string, raw: unknown, legacyStops: string[]): BusRoute[] {
+  const list = Array.isArray(raw) ? raw : [];
   const cleaned: BusRoute[] = [];
   const seen = new Set<string>();
-  for (let i = 0; i < raw.length; i++) {
-    const r = raw[i];
+  const usedNumbers = new Set<number>();
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i] as RouteDraft | null;
     if (!r || typeof r !== 'object') continue;
-    const anchor = cfg.anchorKey || 'station';
-    let id =
-      typeof r.id === 'string' && r.id.trim()
-        ? r.id.trim()
-        : `br-fix-${anchor}-${i}`;
+    let id = typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `br-fix-${anchor}-${i}`;
     if (seen.has(id)) id = `br-fix-${anchor}-${i}-${seen.size}`;
     seen.add(id);
     const fallback = `Route ${cleaned.length + 1}`;
     const name =
-      typeof r.name === 'string' && r.name.trim()
-        ? r.name.trim().slice(0, NAME_MAX)
-        : fallback;
-    cleaned.push({ id, name, stops: cleanStops(r.stops) });
+      typeof r.name === 'string' && r.name.trim() ? r.name.trim().slice(0, NAME_MAX) : fallback;
+    cleaned.push({
+      id,
+      name,
+      number: takeNumber(r.number, usedNumbers),
+      stops: cleanStops(r.stops),
+    });
   }
-  if (cleaned.length === 0) {
-    const legacy = cleanStops(cfg.busRoute);
-    if (legacy.length > 0) {
-      cleaned.push({
-        id: `br-legacy-${cfg.anchorKey || 'station'}`,
-        name: 'Route 1',
-        stops: legacy,
-      });
-    }
+  if (cleaned.length === 0 && legacyStops.length > 0) {
+    cleaned.push({
+      id: `br-legacy-${anchor}`,
+      name: 'Route 1',
+      number: 1,
+      stops: legacyStops,
+    });
   }
   return cleaned;
 }
 
-export function withBusRoutes(cfg: BuildingConfig, routes: BusRoute[]): BuildingConfig {
-  const cleaned = routes.map((r, i) => ({
-    id: r.id,
-    name: (r.name || `Route ${i + 1}`).trim().slice(0, NAME_MAX) || `Route ${i + 1}`,
-    stops: [...r.stops],
-  }));
+/**
+ * Routes stored on a station. A legacy single `busRoute` becomes Route 1
+ * with a stable id so repeated normalizes do not mint a new route.
+ * Each route keeps a unique public number.
+ */
+export function busRoutesOf(cfg: BuildingConfig): BusRoute[] {
+  return normalizeRouteList(cfg.anchorKey || 'station', cfg.busRoutes, cleanStops(cfg.busRoute));
+}
+
+export function withBusRoutes(cfg: BuildingConfig, routes: RouteDraft[]): BuildingConfig {
+  const cleaned = normalizeRouteList(cfg.anchorKey || 'station', routes, []);
   return {
     ...cfg,
     busFleetIds: cfg.busFleetIds ?? [],
@@ -77,12 +110,28 @@ export function findBusRoute(cfg: BuildingConfig, routeId: string): BusRoute | u
 
 export function addBusRoute(cfg: BuildingConfig, name?: string): { cfg: BuildingConfig; route: BusRoute } {
   const routes = busRoutesOf(cfg);
+  const number = nextFreeNumber(new Set(routes.map(r => r.number)));
   const route: BusRoute = {
     id: makeBusRouteId(),
     name: (name || `Route ${routes.length + 1}`).trim().slice(0, NAME_MAX) || `Route ${routes.length + 1}`,
+    number,
     stops: [],
   };
   return { cfg: withBusRoutes(cfg, [...routes, route]), route };
+}
+
+/** Publish a new number for one route. A duplicate or invalid number leaves the station unchanged. */
+export function setBusRouteNumber(cfg: BuildingConfig, routeId: string, number: number): BuildingConfig {
+  const n = usableRouteNumber(number);
+  if (n == null) return cfg;
+  const routes = busRoutesOf(cfg);
+  const current = routes.find(r => r.id === routeId);
+  if (!current || current.number === n) return cfg;
+  if (routes.some(r => r.id !== routeId && r.number === n)) return cfg;
+  return withBusRoutes(
+    cfg,
+    routes.map(r => (r.id === routeId ? { ...r, number: n } : r)),
+  );
 }
 
 export function renameBusRoute(cfg: BuildingConfig, routeId: string, name: string): BuildingConfig {
@@ -107,6 +156,41 @@ export function removeBusRouteStopAt(cfg: BuildingConfig, routeId: string, index
   const routes = busRoutesOf(cfg).map(r =>
     r.id === routeId ? { ...r, stops: r.stops.filter((_, i) => i !== index) } : r,
   );
+  return withBusRoutes(cfg, routes);
+}
+
+/**
+ * Index to pass to moveBusRouteStop when a stop is dropped in a gap.
+ * Gap 0 is before the first stop. Gap `stops.length` is after the last.
+ * The gap immediately before or after the dragged stop keeps its index.
+ */
+export function busStopIndexForGap(fromIndex: number, gapIndex: number): number {
+  return fromIndex < gapIndex ? gapIndex - 1 : gapIndex;
+}
+
+/** Move one stop to a new index. Other stops keep their relative order. */
+export function moveBusRouteStop(
+  cfg: BuildingConfig,
+  routeId: string,
+  fromIndex: number,
+  toIndex: number,
+): BuildingConfig {
+  const routes = busRoutesOf(cfg).map(r => {
+    if (r.id !== routeId) return r;
+    if (fromIndex === toIndex) return r;
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= r.stops.length ||
+      toIndex >= r.stops.length
+    ) {
+      return r;
+    }
+    const stops = r.stops.slice();
+    const [stop] = stops.splice(fromIndex, 1);
+    stops.splice(toIndex, 0, stop);
+    return { ...r, stops };
+  });
   return withBusRoutes(cfg, routes);
 }
 
@@ -139,8 +223,20 @@ export function stampRouteIds(
     const v = next[id];
     if (!v || v.type !== 'bus') continue;
     const resolved = resolveBusRouteId(v, routes);
-    if (!resolved || resolved === v.busRouteId) continue;
-    next[id] = { ...v, busRouteId: resolved, busStationKey: v.busStationKey || stationKey };
+    if (!resolved) continue;
+    const route = routes.find(r => r.id === resolved);
+    if (
+      resolved === v.busRouteId &&
+      (route?.number == null || v.busRouteNumber === route.number)
+    ) {
+      continue;
+    }
+    next[id] = {
+      ...v,
+      busRouteId: resolved,
+      busRouteNumber: route?.number,
+      busStationKey: v.busStationKey || stationKey,
+    };
     changed = true;
   }
   return changed ? next : vehicles;
@@ -152,6 +248,7 @@ export function assignBusToRoute(bus: Vehicle, route: BusRoute, stationKey: stri
     ...bus,
     busStationKey: stationKey,
     busRouteId: route.id,
+    busRouteNumber: route.number,
     busRoute: [...route.stops],
     busRouteIndex: 0,
     busRouteLoops: 0,
@@ -169,6 +266,7 @@ export function assignBusToRoute(bus: Vehicle, route: BusRoute, stationKey: stri
 export function clearVehicleRoute(bus: Vehicle): Vehicle {
   const next: Vehicle = { ...bus, destination: null, isMoving: false };
   delete next.busRouteId;
+  delete next.busRouteNumber;
   delete next.busRoute;
   delete next.busRouteIndex;
   delete next.busRouteLoops;
@@ -189,6 +287,7 @@ export function syncAssignedBuses(
   stationKey: string,
   routeId: string,
   stops: string[],
+  routeNumber?: number,
 ): Record<string, Vehicle> {
   let changed = false;
   const next: Record<string, Vehicle> = { ...vehicles };
@@ -199,12 +298,21 @@ export function syncAssignedBuses(
     if (stops.length === 0) {
       if (prev.length === 0 && !v.busPhase && !v.isMoving) continue;
       const cleared = clearVehicleRoute(v);
-      next[id] = { ...cleared, busRouteId: routeId, busRoute: [], busStationKey: v.busStationKey };
+      next[id] = {
+        ...cleared,
+        busRouteId: routeId,
+        busRoute: [],
+        busStationKey: v.busStationKey,
+        ...(routeNumber != null ? { busRouteNumber: routeNumber } : {}),
+      };
       changed = true;
       continue;
     }
-    const idx = Math.min(v.busRouteIndex ?? 0, stops.length - 1);
-    const same = sameStops(prev, stops) && (v.busRouteIndex ?? 0) === idx;
+    const previousKey = prev[v.busRouteIndex ?? 0];
+    let idx = previousKey ? stops.indexOf(previousKey) : -1;
+    if (idx < 0) idx = Math.min(v.busRouteIndex ?? 0, stops.length - 1);
+    const numberMatches = routeNumber == null || v.busRouteNumber === routeNumber;
+    const same = sameStops(prev, stops) && (v.busRouteIndex ?? 0) === idx && numberMatches;
     if (same) continue;
     const running = v.busPhase === 'route' || v.busPhase === 'boarding';
     const [x, y] = (stops[idx] || stops[0]).split(',').map(Number);
@@ -213,6 +321,7 @@ export function syncAssignedBuses(
       ...v,
       busRoute: [...stops],
       busRouteIndex: idx,
+      ...(routeNumber != null ? { busRouteNumber: routeNumber } : {}),
       ...(running && v.busPhase === 'route' && dest
         ? { destination: dest, isMoving: true }
         : {}),

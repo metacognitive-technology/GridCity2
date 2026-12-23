@@ -231,7 +231,7 @@ function QuickTaskDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-900/40 p-4"
+      className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/40 p-4"
       data-grid-control
       data-testid="quick-task-dialog"
       data-mode={mode}

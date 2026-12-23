@@ -169,7 +169,7 @@ test.describe('indoor location labels', () => {
 });
 
 test.describe('commute: go to work / go home', () => {
-  test('person icons are visible at home, walking, in a car, and at work', () => {
+  test('person icons are visible at home, walking, and at work, and hidden while riding', () => {
     const grid = commuteGrid();
     const now = Date.now();
     const person = createPerson({
@@ -211,10 +211,20 @@ test.describe('commute: go to work / go home', () => {
       activity: 'commuting',
     };
     const inCar = getPersonMapPlacement(driving, grid, vehicles, 0);
-    expect(inCar.visible).toBe(true);
+    expect(inCar.visible).toBe(false);
     expect(inCar.inVehicle).toBe(true);
     expect(inCar.x).toBeGreaterThan(car.x);
     expect(inCar.x).toBeLessThan(car.x + 1);
+
+    const riding: Person = {
+      ...person,
+      id: 'rider',
+      location: { kind: 'vehicle', vehicleId: car.id, seat: 'passenger' },
+      activity: 'commuting',
+    };
+    const passenger = getPersonMapPlacement(riding, grid, vehicles, 0);
+    expect(passenger.visible).toBe(false);
+    expect(passenger.inVehicle).toBe(true);
 
     const atWork: Person = {
       ...person,
@@ -652,6 +662,156 @@ test.describe('commute: go to work / go home', () => {
     }
     expect(dropped[person.id].travelIntent?.leg).toBe('to-train-station');
     expect(dropped[person.id].travelIntent?.viaKey).toBe('5,0');
+  });
+
+  test('bus riders follow a numbered route and transfer toward the destination', () => {
+    const grid: GridData = {
+      '0,0': tile('building-home'),
+      '1,0': tile('road-bus-stop'),
+      '2,0': tile('road-bus-stop'),
+      '9,0': tile('road-bus-stop'),
+      '10,0': tile('road-bus-stop'),
+      '16,0': tile('road-bus-stop'),
+      '17,0': tile('building-factory'),
+    };
+    const now = Date.now();
+    const buildings: Record<string, BuildingConfig> = {
+      '0,2': {
+        anchorKey: '0,2',
+        role: 'bus-station',
+        inventory: {},
+        busRoutes: [
+          { id: 'r1', name: 'Local', number: 1, stops: ['2,0', '9,0', '10,0'] },
+          { id: 'r2', name: 'Express', number: 12, stops: ['9,0', '16,0'] },
+        ],
+      },
+      '17,0': { anchorKey: '17,0', role: 'factory', inventory: {} },
+    };
+    const person: Person = {
+      ...createPerson({
+        firstName: 'Bea',
+        lastName: 'Rider',
+        sex: 'f',
+        ageYears: 29,
+        homeKey: '0,0',
+        workplaceKey: '17,0',
+        now,
+        placeAtWorkplaceIfNew: false,
+      }),
+      travelPreference: 'bus',
+    };
+    const intent = commuteIntentForPerson(person, 'work', {}, { [person.id]: person });
+    const patch = startPersonTravel(person, intent!, now, {
+      grid,
+      buildings,
+      vehicles: {},
+      people: { [person.id]: person },
+      traffic: null,
+    });
+    expect(patch.person.travelIntent?.busRouteNumber).toBe(1);
+    expect(patch.person.travelIntent?.busRouteId).toBe('r1');
+    expect(patch.person.travelIntent?.viaKey).toBe('2,0');
+    expect(patch.person.travelIntent?.alightKey).toBe('9,0');
+    expect(patch.person.busDropoffStop).toBe('9,0');
+    expect(patch.person.travelIntent?.busTransfers).toEqual([
+      { routeId: 'r2', routeNumber: 12, boardKey: '9,0', alightKey: '16,0' },
+    ]);
+    if (patch.person.location.kind === 'walking') {
+      expect(patch.person.location.destKey).toBe('2,0');
+    }
+
+    const waiting: Person = {
+      ...patch.person,
+      activity: 'waiting_bus',
+      activityUntil: now + 180_000,
+      location: { kind: 'outdoor', atKey: '2,0' },
+      travelIntent: { ...patch.person.travelIntent!, leg: 'bus-ride' },
+    };
+    const makeBus = (id: string, x: number, routeId: string, number: number, stops: string[]): Vehicle => ({
+      id,
+      type: 'bus',
+      x,
+      y: 0,
+      heading: 90,
+      lane: 1,
+      progress: 0.5,
+      color: '#2563eb',
+      zIndex: 0,
+      isMoving: false,
+      busPhase: 'boarding',
+      busRouteId: routeId,
+      busRouteNumber: number,
+      busRoute: stops,
+    });
+    const wrong = exchangeBusPassengers(
+      { [waiting.id]: waiting },
+      makeBus('bus-12', 2, 'r2', 12, ['9,0', '16,0']),
+      grid,
+      now,
+    );
+    expect(wrong[waiting.id].location.kind).toBe('outdoor');
+
+    const boarded = exchangeBusPassengers(
+      wrong,
+      makeBus('bus-1', 2, 'r1', 1, ['2,0', '9,0', '10,0']),
+      grid,
+      now,
+    );
+    expect(boarded[waiting.id].location).toEqual({ kind: 'vehicle', vehicleId: 'bus-1', seat: 'passenger' });
+    expect(boarded[waiting.id].travelIntent?.busRouteNumber).toBe(1);
+
+    const passedCloser = exchangeBusPassengers(
+      boarded,
+      makeBus('bus-1', 10, 'r1', 1, ['2,0', '9,0', '10,0']),
+      grid,
+      now,
+    );
+    expect(passedCloser[waiting.id].location.kind).toBe('vehicle');
+
+    const transferred = exchangeBusPassengers(
+      passedCloser,
+      makeBus('bus-1', 9, 'r1', 1, ['2,0', '9,0', '10,0']),
+      grid,
+      now,
+    );
+    expect(transferred[waiting.id].location.kind).toBe('outdoor');
+    expect(transferred[waiting.id].activity).toBe('waiting_bus');
+    expect(transferred[waiting.id].travelIntent?.busRouteNumber).toBe(12);
+    expect(transferred[waiting.id].travelIntent?.alightKey).toBe('16,0');
+    expect(transferred[waiting.id].busDropoffStop).toBe('16,0');
+
+    const stillLocal = exchangeBusPassengers(
+      transferred,
+      makeBus('bus-1', 9, 'r1', 1, ['2,0', '9,0', '10,0']),
+      grid,
+      now,
+    );
+    expect(stillLocal[waiting.id].location.kind).toBe('outdoor');
+
+    const express = exchangeBusPassengers(
+      stillLocal,
+      makeBus('bus-12', 9, 'r2', 12, ['9,0', '16,0']),
+      grid,
+      now,
+    );
+    expect(express[waiting.id].location).toEqual({ kind: 'vehicle', vehicleId: 'bus-12', seat: 'passenger' });
+
+    const arrived = exchangeBusPassengers(
+      express,
+      makeBus('bus-12', 16, 'r2', 12, ['9,0', '16,0']),
+      grid,
+      now,
+    );
+    expect(arrived[waiting.id].location.kind).toBe('outdoor');
+    if (arrived[waiting.id].location.kind === 'outdoor') {
+      expect(arrived[waiting.id].location.atKey).toBe('16,0');
+    }
+    expect(arrived[waiting.id].travelIntent).toEqual({
+      purpose: 'work',
+      destinationKey: '17,0',
+      transport: 'walk',
+      leg: 'from-bus',
+    });
   });
 
   test('robotaxi preference waits at home for the taxi', () => {

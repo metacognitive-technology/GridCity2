@@ -23,9 +23,9 @@ export type TileType =
   | 'road-4lane-end'
   /** 2-lane dead-end bulb; one road connection (same port family as road-end) */
   | 'road-cul-de-sac'
-  /** 2-lane road with curbside bus stop bay */
+  /** 2-lane road with a bus stop bay on each curb */
   | 'road-bus-stop'
-  /** 4-lane road with curbside bus stop bay */
+  /** 4-lane road with a bus stop bay on each curb */
   | 'road-4lane-bus-stop'
   | 'rail-straight'
   | 'rail-curve'
@@ -34,6 +34,10 @@ export type TileType =
   | 'rail-end'
   | 'rail-trestle'
   | 'rail-road-crossing'
+  /** 2×2 right-hand wye: two north rail ports, stem on the south-west cell. */
+  | 'rail-wye'
+  /** Vertical mirror of rail-wye: stem on the south-east cell, curve to the west. */
+  | 'rail-wye-left'
   | 'building-factory'
   | 'building-warehouse'
   | 'building-station'
@@ -144,6 +148,11 @@ export interface Vehicle {
   type?: VehicleType;
   trailers?: number;
   railcars?: RailcarType[];
+  /**
+   * 0–1 along the diverging curve of a rail wye. Absent while the train
+   * stays on a straight rail.
+   */
+  railBranchT?: number;
   isMoving?: boolean;
   speed?: number;
   turnIntent?: 'left' | 'right' | 'straight' | 'uturn' | null;
@@ -153,7 +162,7 @@ export interface Vehicle {
   randomTurning?: boolean;
   parkingStopUntil?: number;
   trafficStopUntil?: number;
-  trafficStopReason?: 'stop-sign' | 'stoplight' | 'yield' | 'vehicle' | 'pedestrian';
+  trafficStopReason?: 'stop-sign' | 'stoplight' | 'yield' | 'vehicle' | 'pedestrian' | 'crossing';
   /** `${gridKey}:${signId}` — stop sign already satisfied on current tile traversal */
   satisfiedStopSignKey?: string;
   lastParkingKey?: string;
@@ -225,6 +234,12 @@ export interface Vehicle {
   busRefuelAccumMs?: number;
   /** Anchor key of assigned building-bus-station */
   busStationKey?: string;
+  /** Wall-clock ms when a train's station dwell ends. */
+  trainStopUntil?: number;
+  /** Station anchor the train already served on this visit. Cleared after it leaves. */
+  trainServedAnchor?: string;
+  /** Public route number copied from the station route, shown on the bus. */
+  busRouteNumber?: number;
   /**
    * Tow truck: id of the vehicle currently hooked behind this truck.
    * Only valid when type === 'tow-truck'.
@@ -290,6 +305,22 @@ export interface PersonTravelIntent {
   leg?: TravelLeg;
   /** Bus stop or train station where the current ride ends */
   alightKey?: string;
+  /** Station route the rider is boarding or riding. */
+  busRouteId?: string;
+  /** Public number the rider matches to a bus. */
+  busRouteNumber?: number;
+  /** Stop where they board this route. A train connection keeps viaKey as the station. */
+  busBoardStop?: string;
+  /** Rides after this one, in order. Empty when this ride ends the bus portion. */
+  busTransfers?: BusRideLeg[];
+}
+
+/** One ride on a numbered route: board at one stop, alight at another. */
+export interface BusRideLeg {
+  routeId: string;
+  routeNumber: number;
+  boardKey: string;
+  alightKey: string;
 }
 
 /**
@@ -367,7 +398,7 @@ export interface Person {
    * How this person travels when a trip starts.
    * car: walk to their car, drive, park at the destination.
    * robotaxi: wait to be picked up and dropped off.
-   * bus: walk to the nearest stop, ride, alight at the stop nearest the destination.
+   * bus: pick a numbered route, walk to its nearest stop, ride, and alight at the stop nearest the destination or a transfer to the next route.
    * train: reach the nearest station by another mode, ride, alight at the station nearest the destination, then continue.
    * walk: sidewalks the whole way.
    */
@@ -471,6 +502,8 @@ export interface ActivePatient {
 export interface BusRoute {
   id: string;
   name: string;
+  /** Public route number. Unique among this station's routes. Riders match it to a bus. */
+  number: number;
   /** Ordered bus-stop tile keys */
   stops: string[];
 }
@@ -557,6 +590,8 @@ export interface StoplightControl {
   greenMs: number;
   phaseStartedAt: number;
   groupId?: string;
+  /** Track signal. Trains only; phases are red and green. */
+  rail?: boolean;
 }
 
 export type TrafficControl = StopSignControl | StoplightControl;

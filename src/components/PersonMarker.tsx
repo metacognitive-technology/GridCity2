@@ -172,7 +172,10 @@ export function PersonMapIcon({
   const tier = personAgeTier(person.ageYears);
   const px = gx * GRID;
   const py = gy * GRID;
+  const routeNo = person.travelIntent?.busRouteNumber;
   const label = `${personDisplayName(person)} · ${formatAge(person.ageYears)}${
+    routeNo != null ? ` · route ${routeNo}` : ''
+  }${
     crossing
       ? ' · crossing'
       : waiting
@@ -194,6 +197,7 @@ export function PersonMapIcon({
   return (
     <button
       type="button"
+      data-testid={`person-map-icon-${person.id}`}
       title={label}
       onClick={e => {
         e.stopPropagation();
@@ -210,17 +214,23 @@ export function PersonMapIcon({
         zIndex: selected ? 140 : inVehicle ? 130 : 110,
       }}
     >
-      {(waiting || crossing || inVehicle) && !selected && (
+      {(waiting || crossing || inVehicle || routeNo != null) && !selected && (
         <span
-          className={`mb-0.5 px-1 py-px rounded text-[7px] font-bold leading-none border shadow-sm ${
+          data-testid={routeNo != null ? `person-bus-route-${person.id}` : undefined}
+          data-route={routeNo != null ? String(routeNo) : undefined}
+          className={`mb-0.5 px-1 py-px text-[7px] font-bold leading-none border shadow-sm ${
+            routeNo != null && !crossing ? 'rounded-full font-black' : 'rounded'
+          } ${
             crossing
               ? 'bg-red-100 text-red-800 border-red-300'
-              : inVehicle
-                ? 'bg-sky-100 text-sky-900 border-sky-300'
-                : 'bg-amber-100 text-amber-900 border-amber-300'
+              : routeNo != null
+                ? 'bg-white text-blue-600 border-blue-600'
+                : inVehicle
+                  ? 'bg-sky-100 text-sky-900 border-sky-300'
+                  : 'bg-amber-100 text-amber-900 border-amber-300'
           }`}
         >
-          {crossing ? 'CROSS' : inVehicle ? 'CAR' : 'WAIT'}
+          {crossing ? 'CROSS' : routeNo != null ? String(routeNo) : inVehicle ? 'CAR' : 'WAIT'}
         </span>
       )}
       <div

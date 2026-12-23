@@ -2,6 +2,63 @@ import type { GridData, GridTile, Point, Vehicle } from './types';
 
 /** Completed route loops before a bus returns to the station for gas. */
 export const BUS_LOOPS_BEFORE_REFUEL = 5;
+
+/**
+ * True when the vehicle loop should not run kinematics for this bus.
+ * A traffic hold (pedestrian yield after riders step off, a signal, a stop sign)
+ * must fall through so the hold can clear. Skipping those frames left the bus
+ * stopped for good.
+ */
+export function busServiceSkipsKinematics(vehicle: {
+  busPhase?: string;
+  isMoving?: boolean;
+  trafficStopReason?: string;
+  trafficStopUntil?: number;
+}): boolean {
+  if (vehicle.busPhase === 'boarding' || vehicle.busPhase === 'refueling') return true;
+  const held = !!vehicle.trafficStopReason || !!vehicle.trafficStopUntil;
+  return !vehicle.isMoving && !held;
+}
+
+export function normalizeHeading(heading: number): number {
+  return ((heading % 360) + 360) % 360;
+}
+
+/** Smallest absolute difference between two headings, in degrees (0–180). */
+export function headingDelta(a: number, b: number): number {
+  let d = Math.abs(normalizeHeading(a) - normalizeHeading(b)) % 360;
+  if (d > 180) d = 360 - d;
+  return d;
+}
+
+/**
+ * Forward axis of a bus-stop tile. Rotation 0 faces north.
+ * The opposite heading is also a legal stop: each curb has its own bay.
+ */
+export function busStopForwardHeading(rotation: number): number {
+  return normalizeHeading(rotation);
+}
+
+/** Both right-hand approaches: forward, and forward + 180. */
+export function busStopLegalHeadings(rotation: number): [number, number] {
+  const forward = busStopForwardHeading(rotation);
+  return [forward, normalizeHeading(forward + 180)];
+}
+
+/** Keep the bus's direction. Snap to the nearer curb heading, never the far one. */
+export function nearestBusStopHeading(rotation: number, heading: number): number {
+  const [forward, back] = busStopLegalHeadings(rotation);
+  return headingDelta(heading, forward) <= headingDelta(heading, back) ? forward : back;
+}
+
+export function isLegalBusStopHeading(
+  rotation: number,
+  heading: number,
+  tolerance = 45,
+): boolean {
+  const [forward, back] = busStopLegalHeadings(rotation);
+  return headingDelta(heading, forward) <= tolerance || headingDelta(heading, back) <= tolerance;
+}
 /** Whole seconds of refuel remaining while parked at the station lot. */
 export const BUS_REFUEL_TICKS = 20;
 

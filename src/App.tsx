@@ -112,15 +112,18 @@ import {
   findBusRoute,
   makeBusRouteId,
   releaseBusesFromRoute,
+  busStopIndexForGap,
+  moveBusRouteStop,
   removeBusRouteStopAt,
   renameBusRoute,
   resolveBusRouteId,
+  setBusRouteNumber,
   stampRouteIds,
   syncAssignedBuses,
   withBusRoutes,
   type PendingBusRouteEdit,
 } from './busRoutes';
-import { traceBusRouteCells } from './busRouteOverlay';
+import { isLegalRoadHop, traceBusRouteCells } from './busRouteOverlay';
 import {
   populateHomes,
   tickPeopleSimulation,
@@ -142,6 +145,11 @@ import {
   peopleShoppingAt,
   syncVehicleOccupancy,
   exchangeBusPassengers,
+  exchangeTrainPassengers,
+  trainStationAnchorAt,
+  trainPlatformAligned,
+  trainPlatformHalt,
+  TRAIN_STATION_DWELL_MS,
   isAdult,
   MS_PER_AGE_YEAR,
   countEmployeesAtBuilding,
@@ -186,6 +194,9 @@ import {
   findBusStationRefuelPoint,
   findNearestBusStationKey,
   isBusRefuelStall,
+  busServiceSkipsKinematics,
+  isLegalBusStopHeading,
+  nearestBusStopHeading,
 } from './bus';
 import {
   DEFAULT_TRAFFIC_STATE,
@@ -199,6 +210,8 @@ import {
   createStopSign,
   findStopSignAt,
   createStoplight,
+  createRailSignal,
+  isRailTrackTile,
   cycleLightPhase,
   advanceLightPhase,
   coordinateLightGroup,
@@ -230,8 +243,10 @@ import {
   isLaneClearForEmergency,
 } from './vehicleCollision';
 import { bindRouteExit, resolveVehicleExit, signalHoldContext } from './vehicleShapes';
+import { activeCrossingKeys, crossingStopLimit } from './railCrossing';
 import { roundaboutYieldLimit } from './roundaboutYield';
 import { headingWhenEnteringTile, roundaboutTravelFactor } from './vehicleTrajectory';
+import { isRailWye, retreatTrain, stepRailWye, wyeKeepsTurnIntent, wyeWorldPorts } from './railWye';
 import {
   connectTowHook,
   disconnectTowHook,
@@ -390,6 +405,8 @@ const TILE_CONNECTIONS: Record<string, number[]> = {
   'rail-end': [2],
   'rail-trestle': [0, 2],
   'rail-road-crossing': [0, 1, 2, 3],
+  'rail-wye': [0, 2],
+  'rail-wye-left': [0, 2],
   'parking-1x1': [0, 1, 2, 3],
   'parking-1x2': [0, 1, 2, 3],
   'parking-1x3': [0, 1, 2, 3],
@@ -405,6 +422,14 @@ const TILE_CONNECTIONS: Record<string, number[]> = {
   'building-home': [0, 1, 2, 3],
   'building-apartment': [0, 1, 2, 3],
 };
+
+/** Rotated connection ports. A wye uses the ports of this cell, not the type. */
+function worldConnectionPorts(tile: { type?: string; rotation?: number; localX?: number; localY?: number } | null | undefined): number[] {
+  if (!tile?.type) return [];
+  const wye = wyeWorldPorts(tile);
+  if (wye) return wye;
+  return (TILE_CONNECTIONS[tile.type] || []).map(p => (p + (tile.rotation || 0) / 90) % 4);
+}
 
 const FOUR_LANE_INNER = 1;
 const FOUR_LANE_OUTER = 2.5;
@@ -481,6 +506,7 @@ export function getMultiTileDimensions(type: string): { w: number; h: number } {
   if (type === 'building-warehouse-large') return { w: 3, h: 2 };
   if (type === 'building-factory-large') return { w: 3, h: 2 };
   if (type === 'building-train-station-large') return { w: 2, h: 2 };
+  if (type === 'rail-wye' || type === 'rail-wye-left') return { w: 2, h: 2 };
   // 4 bays wide × 6 deep (shop + long service bays for any vehicle size)
   if (type === 'building-repair-shop') return { w: 4, h: 6 };
   // 4×4 hospital: wards + ambulance parking strip
@@ -2085,12 +2111,17 @@ export function isBusStationTileType(type: string | undefined): boolean {
 }
 
 /**
- * Bus-stop art is drawn N–S with the bay on the **local east** curb.
- * After rotation, preferred travel heading is local-north (tile.rotation):
- * then the bay sits on the vehicle's right — the curb lane for that stop.
+ * Bus-stop art is drawn N–S with a bay on each curb.
+ * Local north (tile.rotation) uses the east bay. Local south uses the west bay.
+ * Both are right-hand stops. Callers must not flip a bus onto the other heading.
  */
 export function getBusStopApproachHeading(tile: GridTile): number {
   return (((tile.rotation % 360) + 360) % 360);
+}
+
+/** Heading the bus keeps while serving this stop: the nearer of the two curbs. */
+export function getBusStopServiceHeading(tile: GridTile, travelHeading: number): number {
+  return nearestBusStopHeading(tile.rotation || 0, travelHeading);
 }
 
 /**
@@ -2103,23 +2134,61 @@ export function getLegalTrafficLane(is4Lane: boolean, preferOuter = false): numb
 }
 
 /**
- * Lane that sits against the bus-stop bay when traveling the **approach** heading.
- * Always a legal right-hand (positive) lane — buses must approach with correct heading
- * rather than using the wrong-way curb.
+ * Right-hand curb lane for whichever way the bus is traveling.
+ * Positive lane is the east bay when heading matches the tile, and the west bay
+ * when heading is the opposite way. Never a negative (wrong-way) lane.
  */
 export function getBusStopBayLane(tile: GridTile, heading?: number): number {
   const is4 = tile.type.includes('4lane');
-  const approach = getBusStopApproachHeading(tile);
-  const h = heading !== undefined ? ((heading % 360) + 360) % 360 : approach;
-  let diff = Math.abs(h - approach) % 360;
-  if (diff > 180) diff = 360 - diff;
-  // Only legal when traveling approach direction; callers should force approach heading first
-  if (diff > 90) {
-    // Wrong way: still return legal positive for *current* heading (right-hand traffic)
-    return getLegalTrafficLane(is4, true);
-  }
-  // Outer curb lane on 4-lane roads sits next to the painted bay
+  void heading;
   return getLegalTrafficLane(is4, true);
+}
+
+/** Put a bus on a route and send it toward the first stop. */
+function placeBusOnRoute(v: Vehicle, route: BusRoute, stationKey: string, grid: GridData): Vehicle {
+  const first = parseGridKey(route.stops[0]);
+  const firstStop = first ? getBusStopTileAt(grid, first.x, first.y) : undefined;
+  const startHeading = firstStop ? getBusStopApproachHeading(firstStop) : v.heading;
+  const startLane = firstStop
+    ? getBusStopBayLane(firstStop, startHeading)
+    : getLegalTrafficLane(false, false);
+  const next: Vehicle = {
+    ...v,
+    busRouteId: route.id,
+    busRouteNumber: route.number,
+    busRoute: [...route.stops],
+    busRouteIndex: 0,
+    busRouteLoops: 0,
+    busPhase: 'route',
+    busStationKey: stationKey,
+    busStopUntil: undefined,
+    busRefuelTicks: undefined,
+    busRefuelAccumMs: undefined,
+    destination: first,
+    isMoving: !!first,
+    lane: v.lane < 0 ? startLane : Math.abs(v.lane) || startLane,
+    randomTurning: false,
+    turnAroundAtDeadEnd: true,
+    manualOverride: false,
+  };
+  delete next.manualOverrideByUid;
+  return next;
+}
+
+function listBusRouteChoices(buildings: Record<string, BuildingConfig> | undefined) {
+  const choices: { id: string; number: number; name: string; stopCount: number }[] = [];
+  for (const cfg of Object.values(buildings || {})) {
+    for (const route of busRoutesOf(cfg)) {
+      choices.push({
+        id: route.id,
+        number: route.number,
+        name: route.name,
+        stopCount: route.stops.length,
+      });
+    }
+  }
+  choices.sort((a, b) => a.number - b.number || a.name.localeCompare(b.name));
+  return choices;
 }
 
 /** Look up bus-stop tile at a grid cell (if any). */
@@ -2248,8 +2317,8 @@ function processBusArrival(
   const nextStopKey = route.length > 0 ? route[nextIndex] : null;
   const nextStopPt = parseGridKey(nextStopKey || undefined);
   const stopTile = getBusStopTileAt(grid, v.x, v.y);
-  const approachH = stopTile ? getBusStopApproachHeading(stopTile) : v.heading;
-  // Always board facing approach heading on the legal bay curb lane
+  const approachH = stopTile ? getBusStopServiceHeading(stopTile, v.heading) : v.heading;
+  // Board facing the way the bus arrived, on that direction's right-hand bay.
   const bayLane = stopTile
     ? getBusStopBayLane(stopTile, approachH)
     : getLegalTrafficLane(false, false);
@@ -2528,22 +2597,26 @@ export function getRecommendedExit(
   const queue: RouteNode[] = [];
 
   const startTile = getRoutingRoadTile(g[`${cx},${cy}`]);
-  const startPorts = (TILE_CONNECTIONS[startTile?.type || ''] || []).map(
-    p => (p + (startTile?.rotation || 0) / 90) % 4,
-  );
+  const startPorts = worldConnectionPorts(startTile);
   const entryPort = (entryHeading / 90 + 2) % 4;
   const startOneWay = getOneWayTravel(startTile);
-  const possibleExits = driveExitPorts(
+  let possibleExits = driveExitPorts(
     startTile?.type || '',
     startPorts,
     entryPort,
     startOneWay ? startOneWay.exitPort : null,
   );
+  if (startTile?.type === 'rail-road-crossing') {
+    const straight = (entryPort + 2) % 4;
+    possibleExits = possibleExits.includes(straight) ? [straight] : [];
+  }
+  if (possibleExits.length === 0 && !startOneWay && startPorts.includes(entryPort)) {
+    possibleExits = [entryPort];
+  }
 
   if (possibleExits.length === 0) return null;
 
   const destBusStop = getBusStopTileAt(g, dest.x, dest.y);
-  const busApproach = destBusStop ? getBusStopApproachHeading(destBusStop) : null;
   const isBus = vType === 'bus';
 
   // Seed queue with 1-step moves
@@ -2576,14 +2649,11 @@ export function getRecommendedExit(
     // Reached dest tile
     if (node.x === dest.x && node.y === dest.y) {
       let cost = node.cost;
-      // Buses: must prefer arrival heading matching bay approach (legal traffic side)
-      if (destBusStop && busApproach != null) {
-        const hDiff = headingDiffDeg(node.heading, busApproach);
-        if (hDiff <= 45) {
-          cost -= 2; // prefer correct approach
-        } else if (hDiff >= 135) {
-          // Wrong-way on the stop — almost never take this path
-          cost += isBus ? 80 : 8;
+      // Either curb is a legal stop. Arriving sideways is worse; arriving
+      // opposite the tile's forward axis is not, because that curb has a bay.
+      if (destBusStop) {
+        if (isLegalBusStopHeading(destBusStop.rotation || 0, node.heading, 45)) {
+          cost -= 2;
         } else {
           cost += isBus ? 25 : 2;
         }
@@ -2591,13 +2661,6 @@ export function getRecommendedExit(
       if (cost < bestCost) {
         bestCost = cost;
         best = node;
-      }
-      // Keep exploring for a better approach arrival when routing buses to stops
-      if (isBus && destBusStop && busApproach != null) {
-        if (headingDiffDeg(node.heading, busApproach) <= 45) {
-          // Found a correct approach — can still look for shorter correct ones
-        }
-        continue;
       }
       continue;
     }
@@ -2608,18 +2671,23 @@ export function getRecommendedExit(
     const curTile = getRoutingRoadTile(curTiles);
     if (!curTile) continue;
 
-    const ports = (TILE_CONNECTIONS[curTile.type || ''] || []).map(
-      (p: number) => (p + (curTile.rotation || 0) / 90) % 4,
-    );
+    const ports = worldConnectionPorts(curTile);
     const entP = (node.heading / 90 + 2) % 4;
     const curOneWay = getOneWayTravel(curTile);
     if (curOneWay && entP !== curOneWay.enterPort) continue;
-    const nextExits = driveExitPorts(
+    let nextExits = driveExitPorts(
       curTile.type,
       ports,
       entP,
       curOneWay ? curOneWay.exitPort : null,
     );
+    if (curTile.type === 'rail-road-crossing') {
+      const straight = (entP + 2) % 4;
+      nextExits = nextExits.includes(straight) ? [straight] : [];
+    }
+    if (nextExits.length === 0 && !curOneWay && ports.includes(entP)) {
+      nextExits = [entP];
+    }
 
     // Type filters
     if (vType === 'train') {
@@ -2640,17 +2708,21 @@ export function getRecommendedExit(
       const nextRoad = getRoutingRoadTile(nextTiles);
       if (!nextRoad && vType !== 'train') continue;
       const nextOw = nextRoad ? getOneWayTravel(nextRoad) : null;
-      if (nextOw && (exH / 90 + 2) % 4 !== nextOw.enterPort) continue;
+      const nextEnter = (exH / 90 + 2) % 4;
+      if (nextOw) {
+        if (nextEnter !== nextOw.enterPort) continue;
+      } else if (nextRoad) {
+        const nextPorts = worldConnectionPorts(nextRoad);
+        if (!nextPorts.includes(nextEnter)) continue;
+      }
 
       let stepCost = routeStepCost(curTile.type, entP, exP);
-      // Soft bias: when bus destination has a known approach, prefer headings aligned
-      // with that approach as we get close (helps set up the final approach leg)
-      if (isBus && busApproach != null) {
+      // Near a stop, prefer staying on either legal curb heading.
+      if (isBus && destBusStop) {
         const dist = Math.abs(nx - dest.x) + Math.abs(ny - dest.y);
         if (dist <= 6) {
-          const align = headingDiffDeg(exH, busApproach);
-          if (align <= 45) stepCost -= 0.15;
-          else if (align >= 135) stepCost += 0.35;
+          if (isLegalBusStopHeading(destBusStop.rotation || 0, exH, 45)) stepCost -= 0.15;
+          else stepCost += 0.2;
         }
       }
 
@@ -2668,20 +2740,33 @@ export function getRecommendedExit(
 
   if (best) return best.firstExit;
 
-  // Fallback: pick the exit that points most toward dest
-  // For bus stops, bias toward the approach corridor (enter from opposite of approach)
+  // Fallback: the exit that points most toward dest, among exits the next
+  // tile will actually accept. Never aim into a one-way against traffic
+  // or through an edge the road does not connect.
   const dx = dest.x - cx;
   const dy = dest.y - cy;
-  let bestExit = possibleExits[0] * 90;
+  const legalExits = possibleExits.filter(p => {
+    const h = p * 90;
+    const stepX = h === 90 ? 1 : h === 270 ? -1 : 0;
+    const stepY = h === 180 ? 1 : h === 0 ? -1 : 0;
+    const nextRoad = getRoutingRoadTile(g[`${cx + stepX},${cy + stepY}`]);
+    if (!nextRoad) return false;
+    const enterPort = (p + 2) % 4;
+    const ow = getOneWayTravel(nextRoad);
+    if (ow) return enterPort === ow.enterPort;
+    const nextPorts = worldConnectionPorts(nextRoad);
+    return nextPorts.includes(enterPort);
+  });
+  if (legalExits.length === 0) return null;
+  let bestExit = legalExits[0] * 90;
   let bestDot = -999;
-  for (const p of possibleExits) {
+  for (const p of legalExits) {
     const h = p * 90;
     const ddx = h === 90 ? 1 : h === 270 ? -1 : 0;
     const ddy = h === 180 ? 1 : h === 0 ? -1 : 0;
     let dot = ddx * dx + ddy * dy;
-    if (isBus && busApproach != null) {
-      // Prefer turning toward the approach heading when near the stop
-      if (headingDiffDeg(h, busApproach) <= 45) dot += 1.5;
+    if (isBus && destBusStop && isLegalBusStopHeading(destBusStop.rotation || 0, h, 45)) {
+      dot += 1.5;
     }
     if (dot > bestDot) {
       bestDot = dot;
@@ -3495,6 +3580,8 @@ const PALETTE_TILES: { type: TileType; label: string; category: 'road' | 'rail' 
   { type: 'rail-curve', label: 'Curve Rail', category: 'rail' },
   { type: 'rail-t', label: 'Rail T-Junction', category: 'rail' },
   { type: 'rail-cross', label: 'Rail Crossing', category: 'rail' },
+  { type: 'rail-wye', label: 'Rail Wye Right (2×2)', category: 'rail' },
+  { type: 'rail-wye-left', label: 'Rail Wye Left (2×2)', category: 'rail' },
   { type: 'rail-trestle', label: 'Rail Trestle', category: 'rail' },
   { type: 'rail-road-crossing', label: 'RR Crossing', category: 'rail' },
   { type: 'building-factory', label: 'Factory', category: 'building' },
@@ -4106,6 +4193,9 @@ function FloatingVehicleDrivePanel({
   onAssignPassenger,
   onAssignOwnerPerson,
   onClearOwner,
+  onOpenPerson,
+  busRouteChoices,
+  onChangeBusRoute,
 }: {
   vehicleId: string;
   vehicle: Vehicle | undefined;
@@ -4149,6 +4239,10 @@ function FloatingVehicleDrivePanel({
   /** Set owner house from a person's homeKey */
   onAssignOwnerPerson?: (personId: string) => void;
   onClearOwner?: () => void;
+  /** Open this person's floating control panel. */
+  onOpenPerson?: (personId: string) => void;
+  busRouteChoices?: { id: string; number: number; name: string; stopCount: number }[];
+  onChangeBusRoute?: (routeId: string) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
@@ -4659,31 +4753,51 @@ function FloatingVehicleDrivePanel({
             </button>
 
             <span className="text-slate-500 font-semibold self-center">Riding</span>
-            <button
-              type="button"
-              disabled={!hasPeople || !effectiveRoomCode || maxPax <= 0}
-              onClick={() => {
-                onActivate();
-                setPeoplePick(p => (p === 'passenger' ? null : 'passenger'));
-                setPeoplePickFilter('');
-              }}
-              title="Click to add/remove riders from people"
-              className={`text-left truncate rounded-md px-1.5 py-0.5 border transition-colors disabled:opacity-50 ${
-                peoplePick === 'passenger'
-                  ? 'bg-sky-100 border-sky-300 text-sky-900'
-                  : passengers.length
-                    ? 'bg-white border-slate-200 text-slate-800 hover:border-sky-300'
-                    : 'bg-white border-dashed border-slate-300 text-slate-400 italic hover:border-sky-300'
-              }`}
-            >
-              {hasPeople
-                ? passengers.length > 0
-                  ? `${passengers.map(p => personDisplayName(p)).join(', ')} (${passengers.length}/${maxPax})`
-                  : `Click to assign… (0/${maxPax})`
-                : (vehicle?.passengerIds?.length
-                    ? `${vehicle.passengerIds.length} passenger(s)`
-                    : '—')}
-            </button>
+            <div className="flex flex-wrap items-center gap-x-1 gap-y-0.5 min-w-0">
+              {hasPeople && passengers.map((p, i) => (
+                <span key={p.id} className="inline-flex min-w-0 max-w-full">
+                  {i > 0 && <span className="text-slate-300 mr-1">,</span>}
+                  <button
+                    type="button"
+                    data-testid={`vehicle-passenger-${p.id}`}
+                    title={`Open ${personDisplayName(p)}'s panel`}
+                    className="truncate text-sky-800 underline decoration-sky-300 font-medium hover:text-sky-950"
+                    onClick={() => {
+                      onActivate();
+                      onOpenPerson?.(p.id);
+                    }}
+                  >
+                    {personDisplayName(p)}
+                  </button>
+                </span>
+              ))}
+              <button
+                type="button"
+                disabled={!hasPeople || !effectiveRoomCode || maxPax <= 0}
+                data-testid="vehicle-passenger-assign"
+                onClick={() => {
+                  onActivate();
+                  setPeoplePick(p => (p === 'passenger' ? null : 'passenger'));
+                  setPeoplePickFilter('');
+                }}
+                title="Click to add/remove riders from people"
+                className={`text-left truncate rounded-md px-1.5 py-0.5 border transition-colors disabled:opacity-50 ${
+                  peoplePick === 'passenger'
+                    ? 'bg-sky-100 border-sky-300 text-sky-900'
+                    : passengers.length
+                      ? 'bg-white border-slate-200 text-slate-800 hover:border-sky-300'
+                      : 'bg-white border-dashed border-slate-300 text-slate-400 italic hover:border-sky-300'
+                }`}
+              >
+                {hasPeople
+                  ? passengers.length > 0
+                    ? `(${passengers.length}/${maxPax})`
+                    : `Assign… (0/${maxPax})`
+                  : (vehicle?.passengerIds?.length
+                      ? `${vehicle.passengerIds.length} passenger(s)`
+                      : '—')}
+              </button>
+            </div>
 
             <span className="text-slate-500 font-semibold self-center">Owner</span>
             <button
@@ -4725,6 +4839,56 @@ function FloatingVehicleDrivePanel({
               )}
             </button>
           </div>
+
+          {vType === 'bus' && (
+            <div className="space-y-1.5 pt-1 border-t border-slate-200" data-testid="bus-drive-route">
+              <label className="flex items-center gap-2">
+                <span className="text-[10px] font-semibold text-slate-500 shrink-0">Route</span>
+                <select
+                  data-testid="drive-bus-route"
+                  disabled={!effectiveRoomCode}
+                  value={vehicle?.busRouteId || ''}
+                  onChange={e => {
+                    onActivate();
+                    onChangeBusRoute?.(e.target.value);
+                  }}
+                  className="flex-1 min-w-0 border border-slate-200 rounded-md px-1.5 py-1 text-[10px] bg-white disabled:opacity-40"
+                >
+                  <option value="">{(busRouteChoices || []).length === 0 ? 'No routes yet' : 'No route'}</option>
+                  {(busRouteChoices || []).map(route => (
+                    <option key={route.id} value={route.id}>
+                      {route.number} {route.name} ({route.stopCount} stop{route.stopCount === 1 ? '' : 's'})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div data-testid="bus-passenger-count" className="text-[10px] font-bold text-slate-700">
+                Passengers: {passengers.length}
+              </div>
+              <ul data-testid="bus-passenger-list" className="max-h-24 overflow-y-auto space-y-0.5">
+                {passengers.length === 0 ? (
+                  <li className="text-[10px] text-slate-400 italic">No passengers aboard</li>
+                ) : (
+                  passengers.map(p => (
+                    <li key={p.id}>
+                      <button
+                        type="button"
+                        data-testid={`bus-passenger-${p.id}`}
+                        title={`Open ${personDisplayName(p)}'s panel`}
+                        className="w-full text-left text-[10px] text-sky-800 underline decoration-sky-300 font-medium truncate hover:text-sky-950"
+                        onClick={() => {
+                          onActivate();
+                          onOpenPerson?.(p.id);
+                        }}
+                      >
+                        {personDisplayName(p)}
+                      </button>
+                    </li>
+                  ))
+                )}
+              </ul>
+            </div>
+          )}
 
           {peoplePick && hasPeople && (
             <div className="mt-1 rounded-xl border border-slate-200 bg-white shadow-lg overflow-hidden">
@@ -5045,27 +5209,25 @@ function TravelPreferenceSwitch({
       {TRAVEL_PREFERENCE_OPTIONS.map(opt => {
         const on = value === opt.id;
         return (
-          <label
+          <button
             key={opt.id}
-            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold cursor-pointer ${
+            type="button"
+            role="radio"
+            name={name}
+            aria-checked={on}
+            disabled={disabled}
+            data-testid={`travel-pref-${opt.id}`}
+            onClick={() => {
+              if (!disabled) onChange(opt.id);
+            }}
+            className={`px-1.5 py-0.5 rounded-md border text-[10px] font-bold ${
               on
                 ? 'bg-violet-600 text-white border-violet-700'
                 : 'bg-white text-slate-600 border-slate-200 hover:bg-violet-50'
-            } ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+            } ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}
           >
-            <input
-              type="radio"
-              name={name}
-              className="sr-only"
-              checked={on}
-              disabled={disabled}
-              data-testid={`travel-pref-${opt.id}`}
-              onChange={() => {
-                if (!disabled) onChange(opt.id);
-              }}
-            />
             {opt.label}
-          </label>
+          </button>
         );
       })}
     </div>
@@ -5485,6 +5647,7 @@ function FloatingPersonControlPanel({
           Travel
         </div>
         <TravelPreferenceSwitch
+          key={`${personId}:${person.travelPreference ?? 'unset'}`}
           name={`person-travel-${personId}`}
           value={person.travelPreference}
           disabled={!roomCode}
@@ -5672,7 +5835,10 @@ function TrafficPanel({
   const selectedLights = lights.filter(l => selectedIds.has(trafficControlKey(l)));
   const selectedSigns = signs.filter(s => selectedIds.has(trafficControlKey(s)));
   const firstSelected = selectedLights[0];
-  const canLink = selectedLights.length >= 2;
+  const linkableLights = selectedLights.filter(l => l.kind === 'stoplight' && !l.rail);
+  const canLink = linkableLights.length >= 2;
+  const editingRailOnly =
+    selectedLights.length > 0 && selectedLights.every(l => l.kind === 'stoplight' && l.rail);
   const canUnlink = selectedLights.some(l => l.groupId);
 
   const patchSelectedLights = (patch: Partial<Extract<TrafficControl, { kind: 'stoplight' }>>) => {
@@ -5697,7 +5863,7 @@ function TrafficPanel({
         ...prev.controls,
         [ctrlKey]: {
           ...light,
-          phase: cycleLightPhase(light.phase),
+          phase: cycleLightPhase(light.phase, !!light.rail),
           phaseStartedAt: Date.now(),
         },
       },
@@ -5708,7 +5874,7 @@ function TrafficPanel({
     { key: 'redMs' as const, label: 'Red' },
     { key: 'yellowMs' as const, label: 'Yellow' },
     { key: 'greenMs' as const, label: 'Green' },
-  ];
+  ].filter(field => !editingRailOnly || field.key !== 'yellowMs');
 
   const toggleAllOfKind = (kind: 'stop-sign' | 'stoplight') => {
     const items = kind === 'stop-sign' ? signs : lights;
@@ -5752,11 +5918,11 @@ function TrafficPanel({
           </button>
         </div>
         <p className="text-[10px] text-slate-400 leading-snug">
-          Stop signs: click the road end corner or edge on straight roads. Stoplights: click lane end position. Click again to remove. Hover a tile to see IDs.
+          Stop signs: click a road end. Stoplights: click a lane end on a road, or beside the track on a rail tile (red and green only). Click again to remove. Hover a tile to see IDs. Crossing lamps flash on their own when a train is near.
         </p>
         {(selectedSigns.length + selectedLights.length) === 1 && (
           <p className="text-[10px] text-red-500 font-medium leading-snug">
-            One item selected — click a road edge or lane on the grid to move it.
+            One item selected — click a road edge, lane, or rail track on the grid to move it.
           </p>
         )}
       </div>
@@ -5912,7 +6078,7 @@ function TrafficPanel({
                     />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-bold text-slate-700">Light #{light.id}</span>
+                        <span className="text-xs font-bold text-slate-700">{light.rail ? 'Rail' : 'Light'} #{light.id}</span>
                         {light.groupId && (
                           <span
                             className="inline-flex items-center gap-0.5 text-[10px] font-medium text-blue-600 bg-blue-50 px-1 py-0.5 rounded"
@@ -5923,7 +6089,7 @@ function TrafficPanel({
                           </span>
                         )}
                       </div>
-                      <div className="text-[10px] text-slate-400 font-mono truncate">{light.gridKey} · h{light.heading} · lane {light.lane}</div>
+                      <div className="text-[10px] text-slate-400 font-mono truncate">{light.gridKey} · h{light.heading}{light.rail ? '' : ` · lane ${light.lane}`}</div>
                     </div>
                     <button
                       type="button"
@@ -6596,7 +6762,15 @@ function findVehiclesInBusStationBays(
 }
 
 /** Thick blue preview of the route selected in the bus station window. */
-function BusRouteMapOverlay({ stops, grid }: { stops: string[]; grid: GridData }) {
+function BusRouteMapOverlay({
+  stops,
+  grid,
+  highlightKey,
+}: {
+  stops: string[];
+  grid: GridData;
+  highlightKey?: string | null;
+}) {
   const stopKey = stops.join('|');
   const cells = useMemo(() => traceBusRouteCells(grid, stops), [grid, stopKey]);
   const pixel = (p: Point) => ({
@@ -6620,7 +6794,7 @@ function BusRouteMapOverlay({ stops, grid }: { stops: string[]; grid: GridData }
   const width = Math.max(...xs) - minX + pad;
   const height = Math.max(...ys) - minY + pad;
   const rel = line.map(p => ({ x: p.x - minX, y: p.y - minY }));
-  const segments: { key: number; left: number; top: number; len: number; ang: number }[] = [];
+  const segments: { key: number; left: number; top: number; len: number; ang: number; gap: boolean }[] = [];
   for (let i = 0; i < rel.length - 1; i++) {
     const a = rel[i];
     const b = rel[i + 1];
@@ -6628,8 +6802,12 @@ function BusRouteMapOverlay({ stops, grid }: { stops: string[]; grid: GridData }
     const dy = b.y - a.y;
     const len = Math.hypot(dx, dy);
     if (len < 1) continue;
+    const cellA = cells[i];
+    const cellB = cells[i + 1];
+    const gap = !cellA || !cellB || !isLegalRoadHop(grid, cellA, cellB);
     segments.push({
       key: i,
+      gap,
       left: (a.x + b.x) / 2,
       top: (a.y + b.y) / 2,
       len,
@@ -6648,17 +6826,21 @@ function BusRouteMapOverlay({ stops, grid }: { stops: string[]; grid: GridData }
         <div
           key={s.key}
           data-route-seg=""
+          data-route-gap={s.gap ? '' : undefined}
           data-testid={i === 0 ? 'bus-route-overlay-line' : undefined}
           className="absolute"
           style={{
             left: s.left,
             top: s.top,
             width: s.len,
-            height: 14,
+            height: s.gap ? 4 : 14,
             transform: `translate(-50%, -50%) rotate(${s.ang}deg)`,
-            backgroundColor: '#2563eb',
-            borderRadius: 7,
-            boxShadow: '0 0 0 4px #ffffff',
+            backgroundColor: s.gap ? 'transparent' : '#2563eb',
+            backgroundImage: s.gap
+              ? 'repeating-linear-gradient(90deg, #64748b 0 10px, transparent 10px 18px)'
+              : undefined,
+            borderRadius: s.gap ? 0 : 7,
+            boxShadow: s.gap ? undefined : '0 0 0 4px #ffffff',
           }}
         />
       ))}
@@ -6669,12 +6851,16 @@ function BusRouteMapOverlay({ stops, grid }: { stops: string[]; grid: GridData }
           <div
             key={`${m.key}-${m.index}`}
             data-testid={`bus-route-stop-num-${m.index}`}
-            className="absolute z-10 flex items-center justify-center rounded-full bg-white border-[3px] border-blue-600 text-blue-800 font-bold shadow-md"
+            className={`absolute z-10 flex items-center justify-center rounded-full bg-white border-[3px] font-bold shadow-md ${
+              highlightKey === m.key
+                ? 'border-amber-500 text-amber-700 ring-4 ring-amber-300'
+                : 'border-blue-600 text-blue-800'
+            }`}
             style={{
               left: m.x - minX + dup * 16,
               top: m.y - minY - dup * 16,
-              width: 26,
-              height: 26,
+              width: highlightKey === m.key ? 32 : 26,
+              height: highlightKey === m.key ? 32 : 26,
               transform: 'translate(-50%, -50%)',
               fontSize: 13,
               lineHeight: 1,
@@ -6700,6 +6886,9 @@ function BusStationInspectorModal({
   pendingBusRouteEdit,
   setPendingBusRouteEdit,
   onPreviewRoute,
+  onFocusStop,
+  focusedStop,
+  onOpenBus,
   onClose,
 }: {
   bkey: string;
@@ -6713,6 +6902,10 @@ function BusStationInspectorModal({
   pendingBusRouteEdit: PendingBusRouteEdit | null;
   setPendingBusRouteEdit: (edit: PendingBusRouteEdit | null) => void;
   onPreviewRoute: (stops: string[] | null) => void;
+  onFocusStop: (stopKey: string) => void;
+  focusedStop: string | null;
+  /** Select this bus and open its drive panel. */
+  onOpenBus?: (busId: string) => void;
   onClose: () => void;
 }) {
   const routes = busRoutesOf(cfg);
@@ -6727,17 +6920,25 @@ function BusStationInspectorModal({
   const editingHere = pendingBusRouteEdit?.stationKey === bkey ? pendingBusRouteEdit : null;
 
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
-  const selected =
-    routes.find(r => r.id === selectedRouteId) ||
-    (editingHere ? routes.find(r => r.id === editingHere.routeId) : undefined) ||
-    routes[0] ||
-    null;
+  /** True after the user clicks the open route again. Null alone still shows the first route. */
+  const [routeDetailHidden, setRouteDetailHidden] = useState(false);
+  const selected = routeDetailHidden
+    ? null
+    : routes.find(r => r.id === selectedRouteId) ||
+      (editingHere ? routes.find(r => r.id === editingHere.routeId) : undefined) ||
+      routes[0] ||
+      null;
   const [draftName, setDraftName] = useState(selected?.name || '');
+  const [draftNumber, setDraftNumber] = useState(selected ? String(selected.number) : '');
+  const [dragFrom, setDragFrom] = useState<number | null>(null);
+  const [dragOver, setDragOver] = useState<number | null>(null);
+  const dragFromRef = useRef<number | null>(null);
   const previewKey = selected?.stops.join('|') ?? '';
 
   useEffect(() => {
     setDraftName(selected?.name || '');
-  }, [selected?.id, selected?.name]);
+    setDraftNumber(selected ? String(selected.number) : '');
+  }, [selected?.id, selected?.name, selected?.number]);
 
   useEffect(() => {
     onPreviewRoute(selected && selected.stops.length > 0 ? selected.stops : null);
@@ -6782,39 +6983,16 @@ function BusStationInspectorModal({
   const persistRouteStops = (routeId: string, stops: string[]) => {
     const stamped = stampRouteIds(vehicles, fleetIds, routes, bkey);
     const nextRoutes = routes.map(r => (r.id === routeId ? { ...r, stops } : r));
-    const synced = syncAssignedBuses(stamped, bkey, routeId, stops);
+    const routeNumber = nextRoutes.find(r => r.id === routeId)?.number;
+    const synced = syncAssignedBuses(stamped, bkey, routeId, stops, routeNumber);
     saveCfg(
       withBusRoutes({ ...cfg, busFleetIds: fleetIds }, nextRoutes),
       synced !== vehicles ? synced : undefined,
     );
   };
 
-  const poseBusOnRoute = (v: Vehicle, route: BusRoute): Vehicle => {
-    const first = parseGridKey(route.stops[0]);
-    const firstStop = first ? getBusStopTileAt(grid, first.x, first.y) : undefined;
-    const startHeading = firstStop ? getBusStopApproachHeading(firstStop) : v.heading;
-    const startLane = firstStop
-      ? getBusStopBayLane(firstStop, startHeading)
-      : getLegalTrafficLane(false, false);
-    return {
-      ...v,
-      busRouteId: route.id,
-      busRoute: [...route.stops],
-      busRouteIndex: 0,
-      busRouteLoops: 0,
-      busPhase: 'route',
-      busStationKey: bkey,
-      busStopUntil: undefined,
-      busRefuelTicks: undefined,
-      busRefuelAccumMs: undefined,
-      destination: first,
-      isMoving: !!first,
-      lane: v.lane < 0 ? startLane : Math.abs(v.lane) || startLane,
-      randomTurning: false,
-      turnAroundAtDeadEnd: true,
-      manualOverride: false,
-    };
-  };
+  const poseBusOnRoute = (v: Vehicle, route: BusRoute): Vehicle =>
+    placeBusOnRoute(v, route, bkey, grid);
 
   const addBusToFleet = () => {
     const bays = findBusBayCells(bkey, grid);
@@ -6884,11 +7062,19 @@ function BusStationInspectorModal({
 
   const createRoute = () => {
     const added = addBusRoute(cfg);
+    setRouteDetailHidden(false);
     setSelectedRouteId(added.route.id);
     saveCfg(added.cfg);
   };
 
   const selectRoute = (routeId: string) => {
+    if (selected?.id === routeId) {
+      setRouteDetailHidden(true);
+      setSelectedRouteId(null);
+      if (editingHere) setPendingBusRouteEdit(null);
+      return;
+    }
+    setRouteDetailHidden(false);
     setSelectedRouteId(routeId);
     if (editingHere) setPendingBusRouteEdit({ stationKey: bkey, routeId });
   };
@@ -6901,6 +7087,29 @@ function BusStationInspectorModal({
       return;
     }
     saveCfg(renameBusRoute(cfg, selected.id, name));
+  };
+
+  const commitNumber = (raw?: string) => {
+    if (!selected) return;
+    const n = Number(raw ?? draftNumber);
+    if (!Number.isInteger(n) || n === selected.number) {
+      setDraftNumber(String(selected.number));
+      return;
+    }
+    const next = setBusRouteNumber(cfg, selected.id, n);
+    const updated = findBusRoute(next, selected.id);
+    if (!updated || updated.number === selected.number) {
+      setDraftNumber(String(selected.number));
+      return;
+    }
+    const synced = syncAssignedBuses(
+      vehicles,
+      bkey,
+      selected.id,
+      updated.stops,
+      updated.number,
+    );
+    saveCfg(next, synced !== vehicles ? synced : undefined);
   };
 
   const toggleAddStops = () => {
@@ -6917,13 +7126,45 @@ function BusStationInspectorModal({
     persistRouteStops(selected.id, []);
   };
 
+  const commitStops = (nextCfg: BuildingConfig) => {
+    if (!selected) return;
+    const route = findBusRoute(nextCfg, selected.id);
+    const stamped = stampRouteIds(vehicles, fleetIds, routes, bkey);
+    const synced = syncAssignedBuses(stamped, bkey, selected.id, route?.stops || [], route?.number);
+    saveCfg(nextCfg, synced !== vehicles ? synced : undefined);
+  };
+
   const removeStop = (index: number) => {
     if (!selected) return;
-    const next = removeBusRouteStopAt(cfg, selected.id, index);
-    const route = findBusRoute(next, selected.id);
-    const stamped = stampRouteIds(vehicles, fleetIds, routes, bkey);
-    const synced = syncAssignedBuses(stamped, bkey, selected.id, route?.stops || []);
-    saveCfg(next, synced !== vehicles ? synced : undefined);
+    commitStops(removeBusRouteStopAt(cfg, selected.id, index));
+  };
+
+  const reorderStop = (fromIndex: number, toIndex: number) => {
+    if (!selected || fromIndex === toIndex) return;
+    commitStops(moveBusRouteStop(cfg, selected.id, fromIndex, toIndex));
+  };
+
+  const beginStopDrag = (index: number) => {
+    dragFromRef.current = index;
+    setDragFrom(index);
+  };
+
+  const endStopDrag = () => {
+    dragFromRef.current = null;
+    setDragFrom(null);
+    setDragOver(null);
+  };
+
+  const hoverStopGap = (gap: number) => {
+    if (dragFromRef.current == null) return;
+    setDragOver(prev => (prev === gap ? prev : gap));
+  };
+
+  const dropOnStopGap = (gap: number, rawFrom: string) => {
+    const from = dragFromRef.current ?? Number(rawFrom);
+    endStopDrag();
+    if (!Number.isInteger(from)) return;
+    reorderStop(from, busStopIndexForGap(from, gap));
   };
 
   const removeSelectedRoute = () => {
@@ -6932,6 +7173,7 @@ function BusStationInspectorModal({
     const next = deleteBusRoute(cfg, selected.id);
     if (editingHere?.routeId === selected.id) setPendingBusRouteEdit(null);
     const remaining = busRoutesOf(next);
+    setRouteDetailHidden(false);
     setSelectedRouteId(remaining[0]?.id ?? null);
     saveCfg(next, released !== vehicles ? released : undefined);
   };
@@ -7031,7 +7273,7 @@ function BusStationInspectorModal({
             Routes
           </div>
           <p className="text-[10px] text-slate-600 leading-snug">
-            Define several routes by clicking <strong>bus-stop</strong> tiles in order. The selected route is drawn on the map. Then assign each bus to one route.
+            Give each route a number and a name, then add <strong>bus-stop</strong> tiles. Drag a stop into the order the bus should follow. The line on the map follows the roads, including one-way direction, and never runs against traffic. Riders choose a route, walk to its nearest stop, and change buses where the next route meets this one. Assign each bus to one route.
             After <strong>5 loops</strong> a bus returns here for gas ({BUS_REFUEL_TICKS}s) and resumes its route.
           </p>
         </div>
@@ -7066,6 +7308,8 @@ function BusStationInspectorModal({
                     key={route.id}
                     type="button"
                     data-testid={`bus-route-${route.id}`}
+                    aria-pressed={active}
+                    title={active ? 'Hide this route' : 'Show this route'}
                     onClick={() => selectRoute(route.id)}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-left ${
                       active
@@ -7073,7 +7317,10 @@ function BusStationInspectorModal({
                         : 'bg-white text-slate-700 border-blue-100 hover:bg-blue-50'
                     }`}
                   >
-                    <span className="font-semibold truncate">{route.name}</span>
+                    <span className="font-semibold truncate">
+                      <span className="mr-1">{route.number}</span>
+                      {route.name}
+                    </span>
                     <span className={`text-[10px] shrink-0 ${active ? 'text-blue-100' : 'text-slate-500'}`}>
                       {onMap ? 'Adding stops · ' : ''}
                       {route.stops.length} stop{route.stops.length === 1 ? '' : 's'}
@@ -7086,6 +7333,27 @@ function BusStationInspectorModal({
 
           {selected && (
             <div className="space-y-2 rounded-xl border border-slate-100 bg-slate-50 p-2.5">
+              <div className="grid grid-cols-[5.5rem_1fr] gap-2">
+              <label className="block space-y-1">
+                <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wide">Number</span>
+                <input
+                  data-testid="bus-route-number"
+                  type="number"
+                  min={1}
+                  max={999}
+                  value={draftNumber}
+                  disabled={!roomCode}
+                  onChange={e => setDraftNumber(e.target.value)}
+                  onBlur={e => commitNumber(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
+                  className="w-full border border-blue-300 rounded-lg px-2 py-1.5 text-xs font-bold text-blue-700 bg-white focus:outline-none focus:border-blue-500"
+                />
+              </label>
               <label className="block space-y-1">
                 <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wide">Name</span>
                 <input
@@ -7103,6 +7371,7 @@ function BusStationInspectorModal({
                   className="w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs bg-white focus:outline-none focus:border-blue-400"
                 />
               </label>
+              </div>
               <div className="flex flex-wrap gap-1">
                 <button
                   type="button"
@@ -7136,30 +7405,144 @@ function BusStationInspectorModal({
                   Delete route
                 </button>
               </div>
-              <div className="flex flex-wrap gap-1 min-h-[1.5rem]" data-testid="bus-route-stops">
+              <p className="text-[10px] text-slate-500 leading-snug">
+                Drag a stop and drop it in a gap — before the first, between stops, or after the last. Click a coordinate to highlight that stop. × removes it.
+              </p>
+              <div className="flex flex-wrap items-center min-h-[1.5rem]" data-testid="bus-route-stops">
                 {selected.stops.length === 0 && (
                   <span className="text-[10px] text-slate-400 italic">
                     No stops yet — click “Add stops on map”, then bus-stop tiles
                   </span>
                 )}
-                {selected.stops.map((stop, i) => (
-                  <span
-                    key={`${stop}-${i}`}
-                    className="inline-flex items-center gap-0.5 text-[10px] font-mono px-1.5 py-0.5 rounded border bg-white text-blue-800 border-blue-200"
-                    title={`Stop ${i + 1}`}
+                {selected.stops.map((stop, i) => {
+                  const focused = focusedStop === stop;
+                  const gap = (index: number) => {
+                    const active = dragFrom != null && dragOver === index;
+                    return (
+                      <div
+                        key={`gap-${index}`}
+                        data-testid={`bus-route-stop-gap-${index}`}
+                        data-active={active ? 'true' : 'false'}
+                        aria-hidden={dragFrom == null}
+                        onDragOver={(e) => {
+                          if (dragFromRef.current == null) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect = 'move';
+                          hoverStopGap(index);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          dropOnStopGap(index, e.dataTransfer.getData('text/plain'));
+                        }}
+                        className={`shrink-0 self-stretch flex items-center justify-center ${
+                          active ? 'w-3' : 'w-2'
+                        }`}
+                      >
+                        <span
+                          className={`block rounded-full pointer-events-none ${
+                            active
+                              ? 'h-6 w-1 bg-amber-400 shadow-[0_0_0_3px_rgba(251,191,36,0.55)]'
+                              : dragFrom != null
+                                ? 'h-5 w-0.5 bg-amber-200'
+                                : 'h-4 w-px bg-transparent'
+                          }`}
+                        />
+                      </div>
+                    );
+                  };
+                  return (
+                    <div key={`${stop}-${i}`} className="inline-flex items-center">
+                      {gap(i)}
+                      <div
+                        draggable={!!roomCode}
+                        data-testid={`bus-route-stop-${i}`}
+                        onDragStart={(e) => {
+                          if (!roomCode) {
+                            e.preventDefault();
+                            return;
+                          }
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', String(i));
+                          beginStopDrag(i);
+                        }}
+                        onDragOver={(e) => {
+                          if (dragFromRef.current == null) return;
+                          e.preventDefault();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const nextGap = e.clientX < rect.left + rect.width / 2 ? i : i + 1;
+                          e.dataTransfer.dropEffect = 'move';
+                          hoverStopGap(nextGap);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const nextGap = e.clientX < rect.left + rect.width / 2 ? i : i + 1;
+                          dropOnStopGap(nextGap, e.dataTransfer.getData('text/plain'));
+                        }}
+                        onDragEnd={endStopDrag}
+                        className={`inline-flex items-center rounded-full border ${
+                          focused
+                            ? 'border-amber-500 bg-amber-50'
+                            : 'border-blue-200 bg-white'
+                        } ${dragFrom === i ? 'opacity-50' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          data-testid={`bus-route-stop-focus-${i}`}
+                          title="Show this stop on the map"
+                          onClick={() => onFocusStop(stop)}
+                          className="cursor-grab font-mono text-[10px] px-2 py-0.5 rounded-full text-blue-800 active:cursor-grabbing"
+                        >
+                          {i + 1}. {stop}
+                        </button>
+                        <button
+                          type="button"
+                          className="mr-1.5 text-slate-400 hover:text-rose-600"
+                          title="Remove stop from route"
+                          aria-label={`Remove stop ${stop}`}
+                          data-testid={`bus-route-stop-remove-${i}`}
+                          onClick={() => removeStop(i)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {selected.stops.length > 0 && (
+                  <div
+                    data-testid={`bus-route-stop-gap-${selected.stops.length}`}
+                    data-active={dragFrom != null && dragOver === selected.stops.length ? 'true' : 'false'}
+                    aria-hidden={dragFrom == null}
+                    onDragOver={(e) => {
+                      if (dragFromRef.current == null) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      hoverStopGap(selected.stops.length);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      dropOnStopGap(selected.stops.length, e.dataTransfer.getData('text/plain'));
+                    }}
+                    className={`shrink-0 self-stretch flex items-center justify-center ${
+                      dragFrom != null && dragOver === selected.stops.length ? 'w-3' : 'w-2'
+                    }`}
                   >
-                    {i + 1}. {stop}
-                    <button
-                      type="button"
-                      className="ml-0.5 text-slate-400 hover:text-rose-600"
-                      title="Remove stop"
-                      data-testid={`bus-route-stop-remove-${i}`}
-                      onClick={() => removeStop(i)}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
+                    <span
+                      className={`block rounded-full pointer-events-none ${
+                        dragFrom != null && dragOver === selected.stops.length
+                          ? 'h-6 w-1 bg-amber-400 shadow-[0_0_0_3px_rgba(251,191,36,0.55)]'
+                          : dragFrom != null
+                            ? 'h-5 w-0.5 bg-amber-200'
+                            : 'h-4 w-px bg-transparent'
+                      }`}
+                    />
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -7168,7 +7551,7 @@ function BusStationInspectorModal({
                 onClick={startBusesOnSelected}
                 className="w-full py-1.5 rounded-lg text-[11px] font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40"
               >
-                Start buses assigned to {selected.name}
+                Start buses assigned to {selected.number} {selected.name}
               </button>
             </div>
           )}
@@ -7201,8 +7584,12 @@ function BusStationInspectorModal({
               return (
                 <li
                   key={bid}
-                  className="flex flex-col gap-1.5 p-2 rounded-xl border border-slate-100 bg-slate-50"
+                  className="flex flex-col gap-1.5 p-2 rounded-xl border border-slate-100 bg-slate-50 cursor-pointer hover:border-blue-300"
                   data-testid={`bus-fleet-${bid}`}
+                  title="Select this bus and open its controls"
+                  onClick={() => {
+                    if (v) onOpenBus?.(bid);
+                  }}
                 >
                   <div className="flex items-center gap-2">
                     <span
@@ -7215,7 +7602,7 @@ function BusStationInspectorModal({
                         {v
                           ? `@ ${v.x},${v.y}${v.destination ? ` → ${v.destination.x},${v.destination.y}` : ''}`
                           : 'Missing vehicle'}
-                        {assigned ? ` · ${assigned.name}` : ' · No route'}
+                        {assigned ? ` · ${assigned.number} ${assigned.name}` : ' · No route'}
                         {v?.busPhase ? ` · ${v.busPhase}` : ' · Idle'}
                         {typeof v?.busRouteLoops === 'number' && onRoute
                           ? ` · loops ${v.busRouteLoops}/${BUS_LOOPS_BEFORE_REFUEL}`
@@ -7226,7 +7613,7 @@ function BusStationInspectorModal({
                       </div>
                     </div>
                   </div>
-                  <label className="flex items-center gap-2">
+                  <label className="flex items-center gap-2" onClick={e => e.stopPropagation()}>
                     <span className="text-[10px] text-slate-500 shrink-0">Route</span>
                     <select
                       data-testid={`bus-route-select-${bid}`}
@@ -7238,12 +7625,12 @@ function BusStationInspectorModal({
                       <option value="">{routes.length === 0 ? 'Add a route first' : 'No route'}</option>
                       {routes.map(route => (
                         <option key={route.id} value={route.id}>
-                          {route.name} ({route.stops.length} stop{route.stops.length === 1 ? '' : 's'})
+                          {route.number} {route.name} ({route.stops.length} stop{route.stops.length === 1 ? '' : 's'})
                         </option>
                       ))}
                     </select>
                   </label>
-                  <div className="flex flex-wrap gap-1">
+                  <div className="flex flex-wrap gap-1" onClick={e => e.stopPropagation()}>
                     <button
                       type="button"
                       data-testid={`bus-start-${bid}`}
@@ -9051,6 +9438,7 @@ export default function App() {
   const [pastePreviewPos, setPastePreviewPos] = useState<Point | null>(null);
   const [vehicles, _setVehicles] = useState<Record<string, Vehicle>>({});
   const vehiclesRef = useRef<Record<string, Vehicle>>({});
+  const activeCrossings = useMemo(() => activeCrossingKeys(grid, vehicles), [grid, vehicles]);
   const lastSyncedVehicles = useRef<Record<string, Vehicle>>({});
   /**
    * Durable per-vehicle manual-override state (flag + controlling user).
@@ -9157,6 +9545,12 @@ export default function App() {
   const [activePersonPanelId, setActivePersonPanelId] = useState<string | null>(null);
   const personPanelZRef = useRef(140);
   const drivePanelZRef = useRef(140);
+  const takeFloatingZ = useCallback(() => {
+    const z = Math.max(personPanelZRef.current, drivePanelZRef.current) + 1;
+    personPanelZRef.current = z;
+    drivePanelZRef.current = z;
+    return z;
+  }, []);
   /** Vehicle ids with an open floating drive panel (manual control — skip home AI). */
   const drivePanelIdsRef = useRef<Set<string>>(new Set());
 
@@ -9222,6 +9616,8 @@ export default function App() {
   const [pendingBusRouteEdit, setPendingBusRouteEdit] = useState<PendingBusRouteEdit | null>(null);
   /** Stop keys of the route highlighted on the map from the station window */
   const [previewBusStops, setPreviewBusStops] = useState<string[] | null>(null);
+  /** Stop whose coordinate pill was clicked in the station window */
+  const [focusedBusStop, setFocusedBusStop] = useState<string | null>(null);
   const setPreviewBusRoute = useCallback((stops: string[] | null) => {
     setPreviewBusStops(prev => {
       const prevKey = prev?.join('|') ?? '';
@@ -9338,6 +9734,20 @@ export default function App() {
     const ch = containerRef.current?.clientHeight ?? 0;
     const targetWorldX = (x + 0.5) * GRID_SIZE;
     const targetWorldY = (y + 0.5) * GRID_SIZE;
+    setOffset(clampOffset({
+      x: -(targetWorldX * zoom - cw / 2),
+      y: -(targetWorldY * zoom - ch / 2),
+    }));
+  }, [clampOffset, zoom]);
+
+  const focusBusStop = useCallback((stopKey: string) => {
+    const point = parseGridKey(stopKey);
+    if (!point) return;
+    setFocusedBusStop(stopKey);
+    const cw = containerRef.current?.clientWidth ?? 0;
+    const ch = containerRef.current?.clientHeight ?? 0;
+    const targetWorldX = (point.x + 0.5) * GRID_SIZE;
+    const targetWorldY = (point.y + 0.5) * GRID_SIZE;
     setOffset(clampOffset({
       x: -(targetWorldX * zoom - cw / 2),
       y: -(targetWorldY * zoom - ch / 2),
@@ -10363,8 +10773,7 @@ export default function App() {
     /** When true, leave place-on-map mode alone (MapPin / place car) */
     keepPlacing?: boolean;
   }) => {
-    drivePanelZRef.current += 1;
-    const z = drivePanelZRef.current;
+    const z = takeFloatingZ();
     setDrivePanels(prev =>
       prev.map(p => (p.vehicleId === vehicleId ? { ...p, zIndex: z } : p))
     );
@@ -10379,7 +10788,7 @@ export default function App() {
     if (!opts?.keepHomeAssign) {
       setPendingHomeAssign(false);
     }
-  }, []);
+  }, [takeFloatingZ]);
 
   const closeDrivePanel = useCallback((vehicleId: string) => {
     setDrivePanels(prev => prev.filter(p => p.vehicleId !== vehicleId));
@@ -10407,15 +10816,12 @@ export default function App() {
       let cascade = 0;
       for (const id of ids) {
         if (existing.has(id)) {
-          // Bring existing to front
-          drivePanelZRef.current += 1;
-          const z = drivePanelZRef.current;
+          const z = takeFloatingZ();
           const idx = next.findIndex(p => p.vehicleId === id);
           if (idx >= 0) next[idx] = { ...next[idx], zIndex: z };
           continue;
         }
-        drivePanelZRef.current += 1;
-        const z = drivePanelZRef.current;
+        const z = takeFloatingZ();
         const baseX = 72 + (next.length + cascade) * 28;
         const baseY = 96 + (next.length + cascade) * 28;
         next.push({
@@ -10435,7 +10841,55 @@ export default function App() {
     setPendingRouteVehicleId(null);
     setIsPlacingVehicles(false);
     setPendingHomeAssign(false);
-  }, [selectedVehicles]);
+  }, [selectedVehicles, takeFloatingZ]);
+
+  const changeBusRoute = useCallback((vehicleId: string, routeId: string) => {
+    const live = vehiclesRef.current;
+    const v = live[vehicleId];
+    if (!v || v.type !== 'bus') return;
+    const buildings = localEconomyRef.current.buildings || {};
+    let stationKey = v.busStationKey || '';
+    let route: BusRoute | undefined;
+    if (routeId) {
+      for (const [key, cfg] of Object.entries(buildings)) {
+        const found = busRoutesOf(cfg).find(r => r.id === routeId);
+        if (found) {
+          route = found;
+          stationKey = key;
+          break;
+        }
+      }
+      if (!route || !stationKey) return;
+    }
+    const nextBus = !route
+      ? { ...clearVehicleRoute(v), busStationKey: v.busStationKey }
+      : route.stops.length > 0
+        ? placeBusOnRoute(v, route, stationKey, gridRef.current || {})
+        : assignBusToRoute(v, route, stationKey);
+    const nextVehicles = { ...live, [vehicleId]: nextBus };
+    setVehicles(nextVehicles);
+    const prevEco = localEconomyRef.current;
+    let nextEco = prevEco;
+    if (route && stationKey) {
+      const cfg = nextEco.buildings?.[stationKey];
+      const fleet = cfg?.busFleetIds || [];
+      if (cfg && !fleet.includes(vehicleId)) {
+        nextEco = {
+          ...nextEco,
+          buildings: {
+            ...nextEco.buildings,
+            [stationKey]: { ...cfg, busFleetIds: [...fleet, vehicleId] },
+          },
+        };
+        localEconomyRef.current = nextEco;
+        setEconomy(nextEco);
+      }
+    }
+    if (roomCode) {
+      socket.emit('update-vehicles', { roomCode, vehicles: nextVehicles });
+      if (nextEco !== prevEco) socket.emit('update-economy', { roomCode, economy: nextEco });
+    }
+  }, [roomCode, setEconomy, setVehicles]);
 
   /**
    * If the matching type's vehicle list panel is open, scroll that row into view.
@@ -10496,15 +10950,14 @@ export default function App() {
       // If a drive panel is already open for this vehicle, activate it
       setDrivePanels(prev => {
         if (prev.some(p => p.vehicleId === vehicleId)) {
-          drivePanelZRef.current += 1;
-          const z = drivePanelZRef.current;
+          const z = takeFloatingZ();
           setActiveDrivePanelId(vehicleId);
           return prev.map(p => (p.vehicleId === vehicleId ? { ...p, zIndex: z } : p));
         }
         return prev;
       });
     }
-  }, [spawnDrivePanels, scrollVehicleListItemIntoView, isPlacingVehicles]);
+  }, [spawnDrivePanels, scrollVehicleListItemIntoView, isPlacingVehicles, takeFloatingZ]);
 
   const toggleBuildingProduction = useCallback((anchorKey: string) => {
     setEconomy(prev => {
@@ -11092,14 +11545,76 @@ export default function App() {
               vehicle = adv.vehicle;
               nextVehicles[uid] = vehicle;
               hasChanges = true;
-              if (
-                vehicle.busPhase === 'boarding' ||
-                vehicle.busPhase === 'refueling' ||
-                !vehicle.isMoving
-              ) {
+              // Dwell and refuel stay put. A yield or signal must reach the resume
+              // checks below — otherwise the bus never leaves after riders step off.
+              if (busServiceSkipsKinematics(vehicle)) {
                 continue;
               }
               // Fall through to movement with updated destination
+            }
+          }
+
+          if (vehicle.type === 'train') {
+            const stationAnchor = trainStationAnchorAt(vehicle, currentGrid);
+            const nowTrain = Date.now();
+            const peopleLive = () => pendingPeopleUpdate || localEconomyRef.current.people || {};
+            const applyTrainExchange = (base: Vehicle, moving: boolean) => {
+              const peopleMapLive = peopleLive();
+              const exchanged = stationAnchor
+                ? exchangeTrainPassengers(peopleMapLive, base, stationAnchor, currentGrid, nowTrain)
+                : peopleMapLive;
+              if (exchanged !== peopleMapLive) {
+                pendingPeopleUpdate = exchanged;
+                localEconomyRef.current = { ...localEconomyRef.current, people: exchanged };
+              }
+              return syncVehicleOccupancy({ ...base, isMoving: moving }, exchanged);
+            };
+            if (!stationAnchor) {
+              if (vehicle.trainServedAnchor || vehicle.trainStopUntil) {
+                const cleared = { ...vehicle };
+                delete cleared.trainServedAnchor;
+                delete cleared.trainStopUntil;
+                vehicle = cleared;
+                nextVehicles[uid] = vehicle;
+                hasChanges = true;
+              }
+            } else if (vehicle.trainServedAnchor !== stationAnchor) {
+              // Keep rolling through the stop tile until the first passenger car
+              // is centered on it. The engine then sits on the following tile.
+              if (trainPlatformAligned(vehicle, stationAnchor, currentGrid)) {
+                const halt = trainPlatformHalt(vehicle, stationAnchor, currentGrid);
+                const pose = halt && vehicle.x === halt.x && vehicle.y === halt.y
+                  ? { ...vehicle, progress: halt.progress }
+                  : vehicle;
+                vehicle = applyTrainExchange(
+                  { ...pose, trainStopUntil: nowTrain + TRAIN_STATION_DWELL_MS, trainServedAnchor: stationAnchor },
+                  false,
+                );
+                nextVehicles[uid] = vehicle;
+                hasChanges = true;
+                continue;
+              }
+            } else if (vehicle.trainStopUntil && nowTrain < vehicle.trainStopUntil) {
+              vehicle = applyTrainExchange({ ...vehicle, trainServedAnchor: stationAnchor }, false);
+              nextVehicles[uid] = vehicle;
+              hasChanges = true;
+              continue;
+            } else if (vehicle.trainStopUntil && nowTrain >= vehicle.trainStopUntil) {
+              const departed = applyTrainExchange({ ...vehicle, trainServedAnchor: stationAnchor }, true);
+              delete departed.trainStopUntil;
+              vehicle = departed;
+              nextVehicles[uid] = vehicle;
+              hasChanges = true;
+            } else if (manualOverride && !vehicle.isMoving) {
+              const held = applyTrainExchange(vehicle, false);
+              const sameSeats =
+                (held.passengerIds || []).join(',') === (vehicle.passengerIds || []).join(',') &&
+                (held.driverId || '') === (vehicle.driverId || '');
+              if (!sameSeats) {
+                vehicle = held;
+                nextVehicles[uid] = vehicle;
+                hasChanges = true;
+              }
             }
           }
 
@@ -11249,14 +11764,29 @@ export default function App() {
                 continue;
               }
             }
-            // Stoplight resume always applies (emergency+lights may proceed via shouldStopForLight)
-            if (vehicle.trafficStopReason === 'stoplight' && vType !== 'train') {
+            // Stoplight resume always applies (emergency+lights may proceed via shouldStopForLight).
+            // Trains resume from a rail signal; road vehicles also resume from a crossing hold.
+            if (vehicle.trafficStopReason === 'stoplight') {
               const tiles = currentGrid[`${vehicle.x},${vehicle.y}`];
-              const roadTile = getGroundRoadTile(tiles, vehicle.zIndex);
-              const signalCtx = roadTile
-                ? signalHoldContext(vehicle, roadTile, currentGrid)
+              const holdTile = vType === 'train'
+                ? tiles?.find(t => {
+                    const elevated = t.type.includes('bridge') || t.type.includes('trestle');
+                    const onLayer = (vehicle.zIndex === 1 && elevated) || (vehicle.zIndex === 0 && !elevated);
+                    return onLayer && isRailTrackTile(t.type);
+                  })
+                : getGroundRoadTile(tiles, vehicle.zIndex);
+              const signalCtx = holdTile
+                ? signalHoldContext(vehicle, holdTile, currentGrid)
                 : undefined;
-              if (roadTile && !shouldStopForLight(vehicle, trafficState, signalCtx)) {
+              if (holdTile && !shouldStopForLight(vehicle, trafficState, signalCtx)) {
+                const resumed = { ...vehicle, isMoving: true };
+                delete resumed.trafficStopReason;
+                nextVehicles[uid] = resumed;
+                hasChanges = true;
+              }
+            } else if (vehicle.trafficStopReason === 'crossing' && vType !== 'train') {
+              const limit = crossingStopLimit(vehicle, currentGrid, nextVehicles);
+              if (limit == null || vehicle.progress < limit - 1e-3) {
                 const resumed = { ...vehicle, isMoving: true };
                 delete resumed.trafficStopReason;
                 nextVehicles[uid] = resumed;
@@ -11376,18 +11906,14 @@ export default function App() {
               currentTile.type === 'rail-road-crossing';
 
             if (onStop) {
-              const approachH = getBusStopApproachHeading(currentTile);
               const servicingHere =
                 destIsHere ||
                 vehicle.busPhase === 'boarding' ||
                 (vehicle.busRoute || []).some(k => k === currentTileKey);
 
               if (servicingHere) {
-                // Snap to approach heading so bay is on the right (legal traffic side)
-                if (headingDiffDeg(heading, approachH) > 45) {
-                  // Wrong way on stop: reverse to approach (legal direction for bay curb)
-                  heading = approachH;
-                }
+                // Stay on the heading the bus arrived with. That curb is its bay.
+                heading = getBusStopServiceHeading(currentTile, heading);
                 lane = getBusStopBayLane(currentTile, heading);
               } else if (onRoad) {
                 // Passing through stop tile without servicing — still legal lane
@@ -11397,10 +11923,7 @@ export default function App() {
               // En route: always positive (right-hand) lane; outer when heading to a stop
               const preferOuter =
                 !!destStop &&
-                headingDiffDeg(
-                  heading,
-                  getBusStopApproachHeading(destStop),
-                ) <= 50;
+                isLegalBusStopHeading(destStop.rotation || 0, heading, 50);
               const legal = getLegalTrafficLane(is4, preferOuter);
               if (lane < 0 || Math.abs(lane - legal) > 0.01) {
                 // Never stay wrong-way; snap to legal traffic side
@@ -11515,6 +12038,13 @@ export default function App() {
             const onLayer = (zIndex === 1 && bridge) || (zIndex === 0 && !bridge);
             return onLayer && t.type.startsWith('road-');
           });
+          const railSignalTile = vType === 'train'
+            ? currentTiles?.find(t => {
+                const elevated = t.type.includes('bridge') || t.type.includes('trestle');
+                const onLayer = (zIndex === 1 && elevated) || (zIndex === 0 && !elevated);
+                return onLayer && isRailTrackTile(t.type);
+              })
+            : undefined;
           if (
             vType !== 'train' &&
             signalTile &&
@@ -11530,6 +12060,41 @@ export default function App() {
                 ...activeVehicle,
                 isMoving: false,
                 trafficStopReason: 'stoplight',
+              };
+              hasChanges = true;
+              continue;
+            }
+          }
+          if (
+            vType === 'train' &&
+            railSignalTile &&
+            !activeVehicle.stepForward &&
+            !activeVehicle.stepBackward &&
+            shouldStopForLight(
+              activeVehicle,
+              trafficState,
+              signalHoldContext(activeVehicle, railSignalTile, currentGrid),
+            )
+          ) {
+            nextVehicles[uid] = {
+              ...activeVehicle,
+              isMoving: false,
+              trafficStopReason: 'stoplight',
+            };
+            hasChanges = true;
+            continue;
+          }
+          if (
+            vType !== 'train' &&
+            !activeVehicle.stepForward &&
+            !activeVehicle.stepBackward
+          ) {
+            const crossingLimit = crossingStopLimit(activeVehicle, currentGrid, nextVehicles);
+            if (crossingLimit != null && activeVehicle.progress >= crossingLimit - 1e-3) {
+              nextVehicles[uid] = {
+                ...activeVehicle,
+                isMoving: false,
+                trafficStopReason: 'crossing',
               };
               hasChanges = true;
               continue;
@@ -11590,6 +12155,15 @@ export default function App() {
           }
 
           let newProgress = progress + step;
+          if (vType === 'train' && step > 0) {
+            const platformAnchor = trainStationAnchorAt(vehicle, currentGrid);
+            if (platformAnchor && vehicle.trainServedAnchor !== platformAnchor) {
+              const halt = trainPlatformHalt(vehicle, platformAnchor, currentGrid);
+              if (halt && x === halt.x && y === halt.y && newProgress > halt.progress) {
+                newProgress = halt.progress;
+              }
+            }
+          }
           if (step > 0 && (activeVehicle.isMoving || activeVehicle.stepForward)) {
             newProgress = findMaxSafeProgress(activeVehicle, newProgress, nextVehicles, currentGrid);
 
@@ -11617,6 +12191,46 @@ export default function App() {
                 continue;
               }
               newProgress = lightClamp.progress;
+            }
+            if (
+              !activeVehicle.stepForward &&
+              vType === 'train' &&
+              railSignalTile
+            ) {
+              const lightClamp = clampProgressForRedLight(
+                { ...activeVehicle, progress },
+                newProgress,
+                trafficState,
+                signalHoldContext({ ...activeVehicle, progress }, railSignalTile, currentGrid),
+              );
+              if (lightClamp.mustStop) {
+                nextVehicles[uid] = {
+                  ...activeVehicle,
+                  progress: lightClamp.progress,
+                  isMoving: false,
+                  trafficStopReason: 'stoplight',
+                };
+                hasChanges = true;
+                continue;
+              }
+              newProgress = lightClamp.progress;
+            }
+            if (!activeVehicle.stepForward && vType !== 'train') {
+              const crossingLimit = crossingStopLimit(
+                { ...activeVehicle, progress },
+                currentGrid,
+                nextVehicles,
+              );
+              if (crossingLimit != null && newProgress > crossingLimit + 1e-6) {
+                nextVehicles[uid] = {
+                  ...activeVehicle,
+                  progress: progress > crossingLimit ? progress : crossingLimit,
+                  isMoving: false,
+                  trafficStopReason: 'crossing',
+                };
+                hasChanges = true;
+                continue;
+              }
             }
 
             // Do not cross into an occupied 4-way roundabout. F/B stops at the yield line.
@@ -11688,6 +12302,19 @@ export default function App() {
 
           progress = newProgress;
 
+          if (vType === 'train' && currentTile && isRailWye(currentTile.type)) {
+            const applied = newProgress - activeVehicle.progress;
+            const stepped = stepRailWye(activeVehicle, currentTile, currentGrid, applied);
+            if (stepped) {
+              if (activeVehicle.stepForward || activeVehicle.stepBackward) {
+                stepped.stepForward = false;
+                stepped.stepBackward = false;
+              }
+              nextVehicles[uid] = clearStopSignSatisfactionIfNeeded(vehicle, stepped);
+              continue;
+            }
+          }
+
           let newVehicleState = { ...activeVehicle, progress, lane };
           
           if (activeVehicle.stepForward || activeVehicle.stepBackward) {
@@ -11711,6 +12338,24 @@ export default function App() {
                 currentGrid,
               );
             }
+
+            // A bus whose next stop is the cell straight ahead must enter that cell.
+            // Turning around here is what left buses sitting in the previous cell.
+            const aheadStep =
+              heading === 90 ? { dx: 1, dy: 0 }
+                : heading === 270 ? { dx: -1, dy: 0 }
+                  : heading === 180 ? { dx: 0, dy: 1 }
+                    : { dx: 0, dy: -1 };
+            const stopAheadX = x + aheadStep.dx;
+            const stopAheadY = y + aheadStep.dy;
+            const busStopStraightAhead =
+              vehicle.type === 'bus' &&
+              !manualOverride &&
+              !!activeDestination &&
+              activeDestination.x === stopAheadX &&
+              activeDestination.y === stopAheadY &&
+              !!getBusStopTileAt(currentGrid, stopAheadX, stopAheadY);
+            if (busStopStraightAhead) exitHeading = heading;
 
             const dx = exitHeading === 90 ? 1 : exitHeading === 270 ? -1 : 0;
             const dy = exitHeading === 180 ? 1 : exitHeading === 0 ? -1 : 0;
@@ -11747,7 +12392,7 @@ export default function App() {
               }) || validNextTiles[0];
 
               if (nextTile) {
-                const nextPorts = (TILE_CONNECTIONS[nextTile.type] || []).map(p => (p + nextTile.rotation / 90) % 4);
+                const nextPorts = worldConnectionPorts(nextTile);
                 const nextEntryPort = (exitHeading / 90 + 2) % 4;
                 const nextOneWay = getOneWayTravel(nextTile);
                 // Robotaxis may enter any adjacent road from a bay (driveway access),
@@ -11755,6 +12400,7 @@ export default function App() {
                 const robotaxiOntoRoad =
                   vehicle.type === 'taxi' && nextTile.type.startsWith('road');
                 const canEnterNext =
+                  busStopStraightAhead ||
                   (nextOneWay
                     ? nextEntryPort === nextOneWay.enterPort
                     : nextPorts.includes(nextEntryPort)) ||
@@ -11798,18 +12444,11 @@ export default function App() {
                       k => k === `${nextX},${nextY}`,
                     );
                     if (isBusStopTileType(nextTile.type) && (destIsNext || stopOnRoute)) {
-                      const approachH = getBusStopApproachHeading(nextTile);
-                      const approachPort = ((approachH / 90) % 4 + 4) % 4;
-                      // Enter traveling the approach heading when the road allows
-                      // (entry from opposite side of approach port)
-                      const entryNeeded = (approachPort + 2) % 4;
-                      if (nextPorts.includes(approachPort)) {
-                        if (nextEntryPort === entryNeeded || destIsNext) {
-                          enterHeading = approachH;
-                        } else if (headingDiffDeg(enterHeading, approachH) > 90) {
-                          // Prefer approach if current enter is opposite
-                          enterHeading = approachH;
-                        }
+                      const serviceH = getBusStopServiceHeading(nextTile, enterHeading);
+                      // Snap onto the curb heading only when it is the way the bus
+                      // is already going. The opposite curb is a different stop.
+                      if (headingDiffDeg(enterHeading, serviceH) <= 45) {
+                        enterHeading = serviceH;
                       }
                       enterLane = getBusStopBayLane(nextTile, enterHeading);
                     } else if (nextTile.type.startsWith('road') && !isNextOneWay) {
@@ -11823,10 +12462,7 @@ export default function App() {
                         : undefined;
                       const preferOuter =
                         !!destStop &&
-                        headingDiffDeg(
-                          enterHeading,
-                          getBusStopApproachHeading(destStop),
-                        ) <= 50;
+                        isLegalBusStopHeading(destStop.rotation || 0, enterHeading, 50);
                       enterLane = getLegalTrafficLane(isNext4Lane, preferOuter);
                     }
                   }
@@ -11867,11 +12503,13 @@ export default function App() {
                       heading: enterHeading,
                       progress: progress - 1,
                       zIndex: nextIsBridge ? 1 : 0,
-                      turnIntent: activeDestination
-                        ? null
-                        : (allowRandomTurning
-                            ? (['left', 'right', 'straight'][Math.floor(Math.random() * 3)] as any)
-                            : null),
+                      turnIntent: wyeKeepsTurnIntent(nextTile.type, activeVehicle.manualOverride)
+                        ? (activeVehicle.turnIntent ?? null)
+                        : (activeDestination
+                            ? null
+                            : (allowRandomTurning
+                                ? (['left', 'right', 'straight'][Math.floor(Math.random() * 3)] as any)
+                                : null)),
                       // Taxis keep the curved exit heading. A driven taxi also keeps its lane.
                       // Autonomous taxis and buses take the legal lane.
                       // One-way: keep the current lane (both lanes are legal).
@@ -11918,8 +12556,23 @@ export default function App() {
               } : { ...vehicle, progress: 0.99, isMoving: false };
             }
           } else if (progress < 0) {
-            // Simple clamping for backward movement to avoid complex backward routing
-            newVehicleState.progress = 0;
+            if (vehicle.type === 'train') {
+              const backed = retreatTrain(newVehicleState, currentGrid, progress);
+              if (backed) newVehicleState = backed;
+              else newVehicleState.progress = 0;
+            } else {
+              // Road vehicles nudge backward inside the tile and stop at the edge.
+              newVehicleState.progress = 0;
+            }
+          }
+
+          if (newVehicleState.railBranchT != null) {
+            const landed = currentGrid[`${newVehicleState.x},${newVehicleState.y}`];
+            const landedTile = landed?.find(t => {
+              const bridge = t.type.includes('bridge') || t.type.includes('trestle');
+              return (newVehicleState.zIndex === 1 && bridge) || (newVehicleState.zIndex === 0 && !bridge);
+            });
+            if (!isRailWye(landedTile?.type)) delete newVehicleState.railBranchT;
           }
 
           nextVehicles[uid] = clearStopSignSatisfactionIfNeeded(vehicle, newVehicleState);
@@ -12018,7 +12671,7 @@ export default function App() {
             gridRef.current,
             localTrafficRef.current,
             simNow,
-            0.22,
+            0.11,
             eco.buildings,
           );
           if (walked !== p) {
@@ -12589,7 +13242,7 @@ export default function App() {
                 newVehicle.stepForward = true;
                 newVehicle.stepBackward = false;
                 if (newVehicle.parkingStopUntil) delete newVehicle.parkingStopUntil;
-                if (newVehicle.trafficStopReason === 'stoplight') {
+                if (newVehicle.trafficStopReason === 'stoplight' || newVehicle.trafficStopReason === 'crossing') {
                   delete newVehicle.trafficStopReason;
                 }
                 updated = true;
@@ -12598,7 +13251,7 @@ export default function App() {
                 newVehicle.stepBackward = true;
                 newVehicle.stepForward = false;
                 if (newVehicle.parkingStopUntil) delete newVehicle.parkingStopUntil;
-                if (newVehicle.trafficStopReason === 'stoplight') {
+                if (newVehicle.trafficStopReason === 'stoplight' || newVehicle.trafficStopReason === 'crossing') {
                   delete newVehicle.trafficStopReason;
                 }
                 updated = true;
@@ -12634,7 +13287,15 @@ export default function App() {
                   updated = true;
                 }
               } else if (key === 'l' || key === 'r') {
-                if ((newVehicle.type || 'car') === 'train') continue;
+                if ((newVehicle.type || 'car') === 'train') {
+                  // Manual locomotives use L/R to take the diverging rail of a wye.
+                  // A second press of the same key cancels and stays on the straight.
+                  if (!newVehicle.manualOverride) continue;
+                  const intent = key === 'r' ? 'right' : 'left';
+                  newVehicle.turnIntent = newVehicle.turnIntent === intent ? null : intent;
+                  updated = true;
+                  continue;
+                }
 
                 const currentTiles = gridRef.current[`${myVehicle.x},${myVehicle.y}`];
                 const currentTile = currentTiles?.find(t => {
@@ -13200,6 +13861,7 @@ export default function App() {
       delete placed.parkingStopUntil;
       delete placed.trafficStopUntil;
       delete placed.trafficStopReason;
+      delete placed.railBranchT;
       if (placed.homeKey && !placed.manualOverride) {
         placed.nextHomeReturnAt = Date.now() + randomHomeTourDelayMs();
       } else if (placed.manualOverride) {
@@ -13330,7 +13992,8 @@ export default function App() {
           tile === 'building-repair-shop' ||
           tile === 'building-hospital' ||
           tile === 'building-taxi-station' ||
-          tile === 'building-bus-station';
+          tile === 'building-bus-station' ||
+          isRailWye(tile);
 
         if (isMulti || (isBuilding && getMultiTileDimensions(tile).w * getMultiTileDimensions(tile).h > 1)) {
           const { w, h } = getMultiTileDimensions(tile);
@@ -13492,6 +14155,7 @@ export default function App() {
               busStationKey: stationKey,
               maxPassengers: getMaxPassengers('bus'),
               busRouteId: stopKeys.length ? routeId : undefined,
+              busRouteNumber: stopKeys.length ? busRoutesOf(cfg).find(r => r.id === routeId)?.number : undefined,
               busRoute: [...stopKeys],
               busRouteIndex: 0,
               busRouteLoops: 0,
@@ -13625,6 +14289,75 @@ export default function App() {
     if (hasTile(gridX, gridY)) {
       const tiles = getTile(gridX, gridY)!;
       const roadTile = getTrafficRoadTile(tiles);
+      const railTile = tiles.find(t => isRailTrackTile(t.type));
+      if (railTile && trafficTool === 'stoplight') {
+        const slot = detectLightSlotClick(relX, relY, railTile);
+        if (slot) {
+          emitTraffic(prev => {
+            const existing = getStoplightsAt(key, prev).find(
+              l => l.kind === 'stoplight' && l.rail && l.heading === slot.heading
+            );
+            const nextControls = { ...prev.controls };
+            if (existing) {
+              delete nextControls[trafficControlKey(existing)];
+              return { ...prev, controls: nextControls };
+            }
+            const slots = getAvailableLightSlots(railTile);
+            const occupied = getStoplightsAt(key, prev).filter(l => l.kind === 'stoplight' && l.rail).length;
+            if (occupied >= slots.length) return prev;
+            const newLight = createRailSignal(key, slot.heading, prev.nextLightId);
+            nextControls[trafficControlKey(newLight)] = newLight;
+            return { ...prev, controls: nextControls, nextLightId: prev.nextLightId + 1 };
+          });
+        }
+        return;
+      }
+      if (railTile && !trafficTool && !selectedTile && selectedTrafficIds.size === 1) {
+        const selKey = Array.from(selectedTrafficIds)[0];
+        const slot = detectLightSlotClick(relX, relY, railTile);
+        if (slot) {
+          emitTraffic(prev => {
+            const sel = prev.controls[selKey];
+            if (!sel || sel.kind !== 'stoplight' || !sel.rail) return prev;
+            const conflict = getStoplightsAt(key, prev).find(
+              l => l.kind === 'stoplight' && l.rail && l.id !== sel.id && l.heading === slot.heading
+            );
+            const samePlace = sel.gridKey === key && sel.heading === slot.heading;
+            if (conflict || samePlace) return prev;
+            return {
+              ...prev,
+              controls: {
+                ...prev.controls,
+                [selKey]: { ...sel, gridKey: key, heading: slot.heading, lane: 0, rail: true },
+              },
+            };
+          });
+          return;
+        }
+      }
+      if (railTile && !trafficTool && !selectedTile && selectedTrafficIds.size === 0) {
+        const slot = detectLightSlotClick(relX, relY, railTile);
+        if (slot) {
+          emitTraffic(prev => {
+            const light = getStoplightsAt(key, prev).find(
+              l => l.kind === 'stoplight' && l.rail && l.heading === slot.heading
+            );
+            if (!light || light.kind !== 'stoplight') return prev;
+            return {
+              ...prev,
+              controls: {
+                ...prev.controls,
+                [trafficControlKey(light)]: {
+                  ...light,
+                  phase: cycleLightPhase(light.phase, true),
+                  phaseStartedAt: Date.now(),
+                },
+              },
+            };
+          });
+          return;
+        }
+      }
       if (roadTile && isRoadTile(roadTile.type) && !roadTile.type.startsWith('parking-')) {
         if (trafficTool === 'stop-sign' && canPlaceStopSignOnTile(roadTile.type)) {
           const exitPort = detectStopSignPlacementClick(relX, relY, roadTile);
@@ -13685,6 +14418,7 @@ export default function App() {
               };
             }
             if (sel.kind === 'stoplight') {
+              if (sel.rail) return prev;
               const slot = detectLightSlotClick(relX, relY, roadTile);
               if (!slot) return prev;
               const conflict = getStoplightsAt(key, prev).find(
@@ -13890,7 +14624,7 @@ export default function App() {
           const nextCfg = appendBusRouteStop(bcfg, routeId, stopKey);
           const route = findBusRoute(nextCfg, routeId);
           const nextVehicles = route
-            ? syncAssignedBuses(stamped, stationKey, routeId, route.stops)
+            ? syncAssignedBuses(stamped, stationKey, routeId, route.stops, route.number)
             : stamped;
           const nextEco = {
             ...eco,
@@ -14056,7 +14790,8 @@ export default function App() {
           topTile.type === 'building-large-park' || topTile.type === 'building-warehouse-large' ||
           topTile.type === 'building-factory-large' || topTile.type === 'building-train-station-large' ||
           topTile.type === 'building-repair-shop' || topTile.type === 'building-hospital' ||
-          topTile.type === 'building-taxi-station' || topTile.type === 'building-bus-station';
+          topTile.type === 'building-taxi-station' || topTile.type === 'building-bus-station' ||
+          isRailWye(topTile.type);
         if (isMulti) {
           const anchorKey = topTile.part === 'member' ? topTile.anchorKey : key;
           if (anchorKey) {
@@ -14096,7 +14831,8 @@ export default function App() {
         selectedTile === 'building-large-park' || selectedTile === 'building-warehouse-large' ||
         selectedTile === 'building-factory-large' || selectedTile === 'building-train-station-large' ||
         selectedTile === 'building-repair-shop' || selectedTile === 'building-hospital' ||
-        selectedTile === 'building-taxi-station' || selectedTile === 'building-bus-station';
+        selectedTile === 'building-taxi-station' || selectedTile === 'building-bus-station' ||
+        isRailWye(selectedTile);
       if (isMultiTile) {
         const { w, h } = getMultiTileDimensions(selectedTile);
         const cells = getMultiTileCells(selectedTile, rotation);
@@ -14861,8 +15597,7 @@ export default function App() {
 
   const spawnPersonPanel = useCallback((personId: string) => {
     if (!economy.people?.[personId] && !localEconomyRef.current.people?.[personId]) return;
-    personPanelZRef.current += 1;
-    const z = personPanelZRef.current;
+    const z = takeFloatingZ();
     setPersonPanels(prev => {
       const existing = prev.find(p => p.personId === personId);
       if (existing) {
@@ -14882,7 +15617,7 @@ export default function App() {
       ];
     });
     setActivePersonPanelId(personId);
-  }, [economy.people]);
+  }, [economy.people, takeFloatingZ]);
 
   const closePersonPanel = useCallback((personId: string) => {
     setPersonPanels(prev => prev.filter(p => p.personId !== personId));
@@ -14896,14 +15631,13 @@ export default function App() {
   }, []);
 
   const activatePersonPanel = useCallback((personId: string) => {
-    personPanelZRef.current += 1;
-    const z = personPanelZRef.current;
+    const z = takeFloatingZ();
     setPersonPanels(prev =>
       prev.map(p => (p.personId === personId ? { ...p, zIndex: z } : p)),
     );
     setActivePersonPanelId(personId);
     setSelectedPersonIds(new Set([personId]));
-  }, []);
+  }, [takeFloatingZ]);
 
   /** Select a person on the map + People panel (blue highlight / list row) + control panel. */
   const selectPerson = useCallback(
@@ -16205,7 +16939,10 @@ export default function App() {
                 ? findBusRoute(stationCfg, pendingBusRouteEdit.routeId)
                 : undefined;
               const stopCount = editingRoute?.stops.length || 0;
-              return `Click bus-stop tiles for ${editingRoute?.name || 'route'} (${stopCount} stop${stopCount === 1 ? '' : 's'}) · Esc to finish`;
+              const label = editingRoute
+                ? `${editingRoute.number} ${editingRoute.name}`
+                : 'route';
+              return `Click bus-stop tiles for ${label} (${stopCount} stop${stopCount === 1 ? '' : 's'}) · Esc to finish`;
             })()}
           </div>
         )}
@@ -16291,6 +17028,7 @@ export default function App() {
                       growthProgress={tile.growthProgress}
                       burningUntil={tile.burningUntil}
                       burnNow={(() => { void burnUiTick; return Date.now(); })()}
+                      crossingActive={tile.type === 'rail-road-crossing' && activeCrossings.has(key)}
                       coneStageRatio={
                         tile.type === 'tree-pine-seedling'
                           ? Math.min(
@@ -16337,7 +17075,7 @@ export default function App() {
                                   ...prev.controls,
                                   [trafficControlKey(ctrl)]: {
                                     ...ctrl,
-                                    phase: cycleLightPhase(ctrl.phase),
+                                    phase: cycleLightPhase(ctrl.phase, !!ctrl.rail),
                                     phaseStartedAt: Date.now(),
                                   },
                                 },
@@ -16400,7 +17138,7 @@ export default function App() {
               );
             })}
 
-          {/* Person icons at every location: inside, outside, walking, or riding */}
+          {/* Person icons: inside, outside, or walking. Hidden while riding. */}
           {economy.showPersonIcons !== false &&
             economy.people &&
             (() => {
@@ -16552,6 +17290,13 @@ export default function App() {
                   )}
                   <VehicleComponent 
                     {...v} 
+                    driverPresent={!!(v.driverId || getDriverId(economy.people || {}, v.id))}
+                    passengerCount={
+                      (v.passengerIds && v.passengerIds.length > 0
+                        ? v.passengerIds
+                        : getPassengerIds(economy.people || {}, v.id)
+                      ).length
+                    }
                     tileType={currentTile?.type}
                     tileRotation={currentTile?.rotation}
                     tilePart={currentTile?.part}
@@ -16653,7 +17398,16 @@ export default function App() {
                   >
                     {tiles.map((tile, i) => (
                       <div key={i} className="absolute inset-0">
-                        <Tile type={tile.type} rotation={tile.rotation} size={GRID_SIZE} />
+                        <Tile
+                          type={tile.type}
+                          rotation={tile.rotation}
+                          size={GRID_SIZE}
+                          part={tile.part}
+                          localX={tile.localX}
+                          localY={tile.localY}
+                          w={tile.w}
+                          h={tile.h}
+                        />
                       </div>
                     ))}
                   </div>
@@ -16662,8 +17416,26 @@ export default function App() {
             </div>
           )}
           {previewBusStops && previewBusStops.length > 0 && (
-            <BusRouteMapOverlay stops={previewBusStops} grid={grid} />
+            <BusRouteMapOverlay stops={previewBusStops} grid={grid} highlightKey={focusedBusStop} />
           )}
+          {focusedBusStop && (() => {
+            const point = parseGridKey(focusedBusStop);
+            if (!point) return null;
+            return (
+              <div
+                data-testid="bus-stop-highlight"
+                className="absolute pointer-events-none z-[59]"
+                style={{
+                  left: point.x * GRID_SIZE,
+                  top: point.y * GRID_SIZE,
+                  width: GRID_SIZE,
+                  height: GRID_SIZE,
+                }}
+              >
+                <div className="absolute inset-1 rounded-lg border-4 border-amber-400 shadow-[0_0_0_4px_rgba(251,191,36,0.45)] animate-pulse" />
+              </div>
+            );
+          })()}
 
           {/* Selection Box */}
           {selectionStart && selectionEnd && (
@@ -16752,7 +17524,16 @@ export default function App() {
                 >
                   {tiles.map((tile, i) => (
                     <div key={i} className="absolute inset-0">
-                      <Tile type={tile.type} rotation={tile.rotation} size={GRID_SIZE} />
+                      <Tile
+                        type={tile.type}
+                        rotation={tile.rotation}
+                        size={GRID_SIZE}
+                        part={tile.part}
+                        localX={tile.localX}
+                        localY={tile.localY}
+                        w={tile.w}
+                        h={tile.h}
+                      />
                     </div>
                   ))}
                 </div>
@@ -17474,7 +18255,7 @@ export default function App() {
                       const nextControls = { ...prev.controls };
                       selectedTrafficIds.forEach(id => {
                         const c = nextControls[id];
-                        if (c?.kind === 'stoplight') nextControls[id] = { ...c, groupId };
+                        if (c?.kind === 'stoplight' && !c.rail) nextControls[id] = { ...c, groupId };
                       });
                       const coordinated = coordinateLightGroup(Object.values(nextControls), groupId);
                       return {
@@ -18900,6 +19681,7 @@ export default function App() {
                     </span>
                   </div>
                   <TravelPreferenceSwitch
+                    key={Array.from(selectedPersonIds).sort().join('|') || 'none'}
                     name="people-panel-travel"
                     value={selectedTravelPreference}
                     disabled={!roomCode || selectedPersonIds.size === 0}
@@ -19244,6 +20026,18 @@ export default function App() {
                 activateDrivePanel(panel.vehicleId);
                 clearSelectedHomes([panel.vehicleId]);
               }}
+              onOpenPerson={(personId) => {
+                selectPerson(personId, { openEdit: false, openPanel: true, openControl: true });
+              }}
+              busRouteChoices={
+                vehicles[panel.vehicleId]?.type === 'bus'
+                  ? listBusRouteChoices(economy.buildings)
+                  : undefined
+              }
+              onChangeBusRoute={(routeId) => {
+                activateDrivePanel(panel.vehicleId);
+                changeBusRoute(panel.vehicleId, routeId);
+              }}
             />
           ))}
 
@@ -19291,7 +20085,15 @@ export default function App() {
                   pendingBusRouteEdit={pendingBusRouteEdit}
                   setPendingBusRouteEdit={setPendingBusRouteEdit}
                   onPreviewRoute={setPreviewBusRoute}
-                  onClose={() => setInspectBuildingKey(null)}
+                  onFocusStop={focusBusStop}
+                  focusedStop={focusedBusStop}
+                  onOpenBus={(busId) => {
+                    spawnDrivePanels([busId]);
+                  }}
+                  onClose={() => {
+                    setFocusedBusStop(null);
+                    setInspectBuildingKey(null);
+                  }}
                 />
               ) : (
                 <BuildingInspectorModal

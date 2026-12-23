@@ -3,8 +3,9 @@ import { api } from '../../api';
 import { useAuth } from '../auth/AuthProvider';
 import { GoalDialog } from './GoalDialog';
 import { ProgressMeter } from './ProgressMeter';
+import { TaskCreated, useTaskClock } from './TaskCreated';
 import { TaskTags } from './TaskTags';
-import type { GoalItem, ProjectItem, TaskItem } from './types';
+import { taskStatusLabel, type GoalItem, type ProjectItem, type TaskItem } from './types';
 
 function countLabel(count: number, singular: string, plural: string) {
   return `${count} ${count === 1 ? singular : plural}`;
@@ -18,6 +19,7 @@ export function GoalsTab({
   onComplete: (task: TaskItem) => Promise<void> | void;
 }) {
   const auth = useAuth();
+  const now = useTaskClock();
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -68,22 +70,28 @@ export function GoalsTab({
   const friendly = auth.user?.role === 'player';
 
   const linkedTask = (task: TaskItem) => (
-    <div key={task.id} data-testid="goal-linked-task" data-title={task.title} data-status={task.status} className="flex items-center gap-2 text-xs">
-      <span className="flex-1 truncate">{task.title}</span>
-      <TaskTags tags={task.tags} />
-      <span className="text-[10px] uppercase text-slate-400">{task.status === 'in_progress' ? 'In progress' : task.status}</span>
-      {canFinish(task) && (
-        <button
-          type="button"
-          data-testid="task-complete"
-          className={friendly
-            ? 'font-black text-white bg-blue-600 px-3 py-1 rounded-full'
-            : 'font-bold text-blue-600'}
-          onClick={() => void complete(task)}
-        >
-          Complete
-        </button>
-      )}
+    <div key={task.id} data-testid="goal-linked-task" data-title={task.title} data-status={task.status} className="text-xs">
+      <div className="flex items-center gap-2">
+        <span className="flex-1 truncate">{task.title}</span>
+        <span data-testid="task-assignee-label" className="text-[10px] font-semibold text-slate-500 truncate max-w-[8rem]">
+          {task.assigneeName || 'Unassigned'}
+        </span>
+        <TaskTags tags={task.tags} />
+        <span className="text-[10px] uppercase text-slate-400">{taskStatusLabel(task.status)}</span>
+        {canFinish(task) && (
+          <button
+            type="button"
+            data-testid="task-complete"
+            className={friendly
+              ? 'font-black text-blue-600 bg-white border-2 border-blue-600 px-3 py-1 rounded-full'
+              : 'font-bold text-blue-600 bg-white border border-blue-600 px-2 py-0.5 rounded-full'}
+            onClick={() => void complete(task)}
+          >
+            Done
+          </button>
+        )}
+      </div>
+      <TaskCreated createdAt={task.createdAt} now={now} className="text-[10px] text-slate-400" />
     </div>
   );
 

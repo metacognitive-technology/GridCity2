@@ -6,12 +6,15 @@ import {
   DIVIDER_RIGHT,
   RAIL_LEFT,
   RAIL_RIGHT,
+  RAIL_TIE_SPAN,
+  RAIL_TIE_START,
   ROAD_INSET_2L,
   ROAD_INSET_4L,
   ROAD_OUTER_2L,
   ROAD_OUTER_4L,
   ROAD_WIDTH_2L,
   ROAD_WIDTH_4L,
+  busStopBayRects,
   ROUNDABOUT_ISLAND_R,
   ROUNDABOUT_LANE_R,
   ROUNDABOUT_OUTER_R,
@@ -20,6 +23,7 @@ import {
   svgN,
 } from '../roadGeometry';
 import { TileType } from '../types';
+import { wyeCellArt, wyeCellHasStraight, wyePath, type WyeHand } from '../railWye';
 
 interface TileProps {
   type: TileType;
@@ -37,6 +41,8 @@ interface TileProps {
   burningUntil?: number;
   /** Wall-clock now for burn animation progress (optional; Tile may use Date.now) */
   burnNow?: number;
+  /** Railroad crossing lamps flash while a train occupies or approaches the cell. */
+  crossingActive?: boolean;
 }
 
 const PineTreeGraphic = () => (
@@ -222,6 +228,7 @@ export const Tile: React.FC<TileProps> = ({
   coneStageRatio = 0.125,
   burningUntil,
   burnNow,
+  crossingActive = false,
 }) => {
   const now = burnNow ?? Date.now();
   const isBurning = typeof burningUntil === 'number' && burningUntil > now;
@@ -501,7 +508,7 @@ export const Tile: React.FC<TileProps> = ({
               <>
                 {/* Rail ties */}
                 {[8, 24, 40, 56].map(y => (
-                  <rect key={y} x={svgN(RAIL_LEFT - 3)} y={y-2} width={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} height="4" fill={stripeColor} />
+                  <rect key={y} x={svgN(RAIL_TIE_START)} y={y-2} width={svgN(RAIL_TIE_SPAN)} height="4" fill={stripeColor} />
                 ))}
                 {/* Metal rails */}
                 <rect x={svgN(RAIL_LEFT)} y="0" width="2" height="64" fill={railMetalColor} />
@@ -590,11 +597,11 @@ export const Tile: React.FC<TileProps> = ({
               <>
                 {/* Vertical ties */}
                 {[8, 24, 40, 56].map(y => (
-                  <rect key={y} x={svgN(RAIL_LEFT - 3)} y={y-2} width={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} height="4" fill={stripeColor} />
+                  <rect key={y} x={svgN(RAIL_TIE_START)} y={y-2} width={svgN(RAIL_TIE_SPAN)} height="4" fill={stripeColor} />
                 ))}
                 {/* Horizontal ties */}
                 {[8, 24].map(x => (
-                  <rect key={x} x={x-2} y={svgN(RAIL_LEFT - 3)} width="4" height={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} fill={stripeColor} />
+                  <rect key={x} x={x-2} y={svgN(RAIL_TIE_START)} width="4" height={svgN(RAIL_TIE_SPAN)} fill={stripeColor} />
                 ))}
                 {/* Vertical rails */}
                 <rect x={svgN(RAIL_LEFT)} y="0" width="2" height="64" fill={railMetalColor} />
@@ -640,11 +647,11 @@ export const Tile: React.FC<TileProps> = ({
               <>
                 {/* Vertical ties */}
                 {[8, 24, 40, 56].map(y => (
-                  <rect key={y} x={svgN(RAIL_LEFT - 3)} y={y-2} width={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} height="4" fill={stripeColor} />
+                  <rect key={y} x={svgN(RAIL_TIE_START)} y={y-2} width={svgN(RAIL_TIE_SPAN)} height="4" fill={stripeColor} />
                 ))}
                 {/* Horizontal ties */}
                 {[8, 24, 40, 56].map(x => (
-                  <rect key={x} x={x-2} y={svgN(RAIL_LEFT - 3)} width="4" height={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} fill={stripeColor} />
+                  <rect key={x} x={x-2} y={svgN(RAIL_TIE_START)} width="4" height={svgN(RAIL_TIE_SPAN)} fill={stripeColor} />
                 ))}
                 {/* Vertical rails */}
                 <rect x={svgN(RAIL_LEFT)} y="0" width="2" height="64" fill={railMetalColor} />
@@ -754,11 +761,11 @@ export const Tile: React.FC<TileProps> = ({
             <rect x={endX} y="32" width={endWidth} height="32" fill={color} />
             {isRail ? (
               <>
-                <rect x={svgN(RAIL_LEFT - 3)} y="40" width={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} height="4" fill={stripeColor} />
-                <rect x={svgN(RAIL_LEFT - 3)} y="56" width={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} height="4" fill={stripeColor} />
+                <rect x={svgN(RAIL_TIE_START)} y="40" width={svgN(RAIL_TIE_SPAN)} height="4" fill={stripeColor} />
+                <rect x={svgN(RAIL_TIE_START)} y="56" width={svgN(RAIL_TIE_SPAN)} height="4" fill={stripeColor} />
                 <rect x={svgN(RAIL_LEFT)} y="32" width="2" height="32" fill={railMetalColor} />
                 <rect x={svgN(RAIL_RIGHT)} y="32" width="2" height="32" fill={railMetalColor} />
-                <rect x={svgN(RAIL_LEFT - 3)} y="32" width={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} height="4" fill="#64748b" />
+                <rect x={svgN(RAIL_TIE_START)} y="32" width={svgN(RAIL_TIE_SPAN)} height="4" fill="#64748b" />
               </>
             ) : is4LaneEnd ? (
               <>
@@ -787,34 +794,61 @@ export const Tile: React.FC<TileProps> = ({
         );
       case 'road-bus-stop':
       case 'road-4lane-bus-stop': {
-        // N–S travel art; rotation handles orientation. Bus bay sits on the east (right) curb.
+        // N–S travel art; rotation handles orientation. One pull-out on each curb.
         const is4 = type === 'road-4lane-bus-stop';
         const rW = is4 ? ROAD_WIDTH_4L : ROAD_WIDTH_2L;
         const rX = is4 ? ROAD_INSET_4L : ROAD_INSET_2L;
-        const bayX = is4 ? ROAD_OUTER_4L : ROAD_OUTER_2L;
-        const bayW = is4 ? Math.max(10, 64 - bayX - 2) : Math.max(12, 64 - bayX - 4);
+        const bays = busStopBayRects(is4);
         return (
           <>
-            {/* Main carriageway */}
             <rect x={rX} y="0" width={rW} height="64" fill={color} />
-            {/* Bus pull-out bay on right */}
-            <rect x={bayX} y="12" width={bayW} height="40" fill={color} />
-            <path
-              d={`M ${bayX} 12 L ${bayX + bayW} 16 L ${bayX + bayW} 48 L ${bayX} 52 Z`}
-              fill="#4b5563"
-              opacity="0.35"
-            />
-            {/* Curb cut dashes */}
-            <line
-              x1={bayX}
-              y1="12"
-              x2={bayX}
-              y2="52"
-              stroke="#fbbf24"
-              strokeWidth="2"
-              strokeDasharray="4,3"
-            />
-            {/* Lane markings */}
+            {bays.map((bay) => {
+              const width = bay.x1 - bay.x0;
+              const outerIsWest = bay.side === 'west';
+              const flare = outerIsWest
+                ? `M ${bay.innerX} 12 L ${bay.x0} 16 L ${bay.x0} 48 L ${bay.innerX} 52 Z`
+                : `M ${bay.innerX} 12 L ${bay.x1} 16 L ${bay.x1} 48 L ${bay.innerX} 52 Z`;
+              const postX = outerIsWest ? bay.x0 : Math.min(TILE_PX - 4, bay.x1 - 3);
+              const roofX = outerIsWest ? Math.max(0, bay.x0 - 2) : Math.min(TILE_PX - 6, bay.x1 - 5);
+              const signX = outerIsWest ? bay.x0 + 1 : Math.min(TILE_PX - 3, bay.x1 - 1);
+              // A narrow 4-lane margin cannot hold the wordmark. Paint it on the
+              // outer lane, inboard of the curb, so both sides stay readable.
+              const labelInBay = width >= 11;
+              const center = labelInBay
+                ? bay.x0 + width / 2
+                : bay.innerX + (outerIsWest ? 8 : -8);
+              const barW = labelInBay ? Math.max(8, width - 2) : 14;
+              const barX = center - barW / 2;
+              return (
+                <g key={bay.side} data-testid="bus-stop-bay" data-side={bay.side}>
+                  <rect x={bay.x0} y={bay.y0} width={width} height={bay.y1 - bay.y0} fill={color} />
+                  <path d={flare} fill="#4b5563" opacity="0.35" />
+                  <line
+                    x1={bay.innerX}
+                    y1={bay.y0}
+                    x2={bay.innerX}
+                    y2={bay.y1}
+                    stroke="#fbbf24"
+                    strokeWidth="2"
+                    strokeDasharray="4,3"
+                  />
+                  <rect x={barX} y="28" width={barW} height="8" fill="#fbbf24" opacity="0.9" rx="1" />
+                  <text
+                    x={center}
+                    y="34.5"
+                    fill="#1e293b"
+                    fontSize="6"
+                    textAnchor="middle"
+                    fontWeight="bold"
+                  >
+                    BUS
+                  </text>
+                  <rect x={postX} y="20" width="3" height="24" fill="#64748b" />
+                  <rect x={roofX} y="18" width="7" height="3" fill="#94a3b8" />
+                  <circle cx={signX} cy="16" r="1.5" fill="#3b82f6" />
+                </g>
+              );
+            })}
             {is4 ? (
               <>
                 <rect x={TILE_CENTER - 1} y="0" width="2" height="64" fill="#fbbf24" />
@@ -827,22 +861,6 @@ export const Tile: React.FC<TileProps> = ({
                 <rect x={TILE_CENTER - 1} y="44" width="2" height="12" fill={stripeColor} />
               </>
             )}
-            {/* Bus bay wordmark + stop bar */}
-            <rect x={bayX + 1} y="28" width={Math.max(8, bayW - 2)} height="8" fill="#fbbf24" opacity="0.9" rx="1" />
-            <text
-              x={bayX + bayW / 2}
-              y="34.5"
-              fill="#1e293b"
-              fontSize="6"
-              textAnchor="middle"
-              fontWeight="bold"
-            >
-              BUS
-            </text>
-            {/* Shelter on far curb */}
-            <rect x={Math.min(60, bayX + bayW - 3)} y="20" width="3" height="24" fill="#64748b" />
-            <rect x={Math.min(58, bayX + bayW - 5)} y="18" width="7" height="3" fill="#94a3b8" />
-            <circle cx={Math.min(61, bayX + bayW - 1)} cy="16" r="1.5" fill="#3b82f6" />
           </>
         );
       }
@@ -953,14 +971,16 @@ export const Tile: React.FC<TileProps> = ({
             <rect x="0" y={svgN(ROAD_INSET_2L)} width="64" height={svgN(ROAD_WIDTH_2L)} fill="#374151" />
             <rect x={svgN(ROAD_INSET_2L)} y="0" width={svgN(ROAD_WIDTH_2L)} height="64" fill="transparent" />
             {[8, 24, 40, 56].map(y => (
-              <rect key={y} x={svgN(RAIL_LEFT - 3)} y={y-2} width={svgN(RAIL_RIGHT - RAIL_LEFT + 6)} height="4" fill="#9ca3af" />
+              <rect key={y} x={svgN(RAIL_TIE_START)} y={y-2} width={svgN(RAIL_TIE_SPAN)} height="4" fill="#9ca3af" />
             ))}
             <rect x={svgN(RAIL_LEFT)} y="0" width="2" height="64" fill={railMetalColor} />
             <rect x={svgN(RAIL_RIGHT)} y="0" width="2" height="64" fill={railMetalColor} />
             <rect x={svgN(ROAD_INSET_2L - 12)} y={TILE_CENTER - 1} width="12" height="2" fill="#ffffff" />
             <rect x={svgN(ROAD_OUTER_2L)} y={TILE_CENTER - 1} width="12" height="2" fill="#ffffff" />
-            <circle cx="12" cy="12" r="4" fill="#ef4444" />
-            <circle cx="52" cy="52" r="4" fill="#ef4444" />
+            <g data-testid="crossing-lights" data-active={crossingActive ? 'true' : 'false'} opacity={crossingActive ? 1 : 0.28}>
+              <circle cx="12" cy="12" r="4" fill="#ef4444" className={crossingActive ? 'crossing-lamp' : undefined} />
+              <circle cx="52" cy="52" r="4" fill="#ef4444" className={crossingActive ? 'crossing-lamp-alt' : undefined} />
+            </g>
           </>
         );
       case 'building-factory':
@@ -1409,6 +1429,56 @@ export const Tile: React.FC<TileProps> = ({
             ))}
           </>
         );
+      case 'rail-wye':
+      case 'rail-wye-left': {
+        const hand: WyeHand = type === 'rail-wye-left' ? 'left' : 'right';
+        const wyeCell = (lx: number, ly: number) => {
+          const art = wyeCellArt(lx, ly, hand);
+          const left = wyePath(art.left);
+          const right = wyePath(art.right);
+          return (
+            <g>
+              {wyeCellHasStraight(lx, hand) && (
+                <>
+                  {[8, 24, 40, 56].map(y => (
+                    <rect key={`tie-${y}`} x={RAIL_TIE_START} y={y - 2} width={RAIL_TIE_SPAN} height="4" fill={stripeColor} />
+                  ))}
+                  <rect x={RAIL_LEFT} y="0" width="2" height="64" fill={railMetalColor} />
+                  <rect x={RAIL_RIGHT} y="0" width="2" height="64" fill={railMetalColor} />
+                </>
+              )}
+              {art.ties.map((tie, i) => (
+                <line
+                  key={`ctie-${i}`}
+                  x1={tie[0].x}
+                  y1={tie[0].y}
+                  x2={tie[1].x}
+                  y2={tie[1].y}
+                  stroke={stripeColor}
+                  strokeWidth="4"
+                />
+              ))}
+              {left && <path d={left} fill="none" stroke={railMetalColor} strokeWidth="2" />}
+              {right && <path d={right} fill="none" stroke={railMetalColor} strokeWidth="2" />}
+            </g>
+          );
+        };
+        // Palette button has no footprint, so show the whole 2×2 shrunk into one icon.
+        if ((w ?? 1) === 1 && (h ?? 1) === 1) {
+          return (
+            <g transform="scale(0.5)" data-testid={hand === 'left' ? 'rail-wye-left-icon' : 'rail-wye-icon'}>
+              {[0, 1].map(ly =>
+                [0, 1].map(lx => (
+                  <g key={`${lx},${ly}`} transform={`translate(${lx * 64} ${ly * 64})`}>
+                    {wyeCell(lx, ly)}
+                  </g>
+                )),
+              )}
+            </g>
+          );
+        }
+        return <g data-testid={hand === 'left' ? 'rail-wye-left' : 'rail-wye'}>{wyeCell(localX, localY)}</g>;
+      }
       default:
         return null;
     }
@@ -1420,6 +1490,7 @@ export const Tile: React.FC<TileProps> = ({
       width={size} 
       height={size} 
       className={`transition-transform duration-200 ${className}`}
+      overflow={type === 'rail-wye' || type === 'rail-wye-left' ? 'visible' : undefined}
       style={{ transform: `rotate(${rotation}deg)` }}
     >
       {renderContent()}

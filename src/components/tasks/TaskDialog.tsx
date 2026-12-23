@@ -3,8 +3,9 @@ import { api } from '../../api';
 import { parseCriteria } from '../../shared/taskCriteria';
 import { blockGridPointerEvents } from '../dockEvents';
 import { CriteriaFields } from './CriteriaFields';
+import { TaskCreated, useTaskClock } from './TaskCreated';
 import { TaskTags } from './TaskTags';
-import type { GoalItem, PersonOption, ProjectItem, TaskItem } from './types';
+import { compareText, type GoalItem, type PersonOption, type ProjectItem, type TaskItem } from './types';
 
 type Draft = {
   title: string;
@@ -59,11 +60,13 @@ function fromTask(task: TaskItem): Draft {
 export function TaskDialog({
   task,
   people,
+  defaultAssigneeId = '',
   onClose,
   onSaved,
 }: {
   task: TaskItem | null;
   people: PersonOption[];
+  defaultAssigneeId?: string;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -76,14 +79,17 @@ export function TaskDialog({
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [linksReady, setLinksReady] = useState(false);
+  const now = useTaskClock();
 
   useEffect(() => {
-    setDraft(task ? fromTask(task) : emptyDraft());
+    const next = task ? fromTask(task) : emptyDraft();
+    if (!task && defaultAssigneeId) next.assigneeId = defaultAssigneeId;
+    setDraft(next);
     setComments(task?.comments || []);
     setMore(!!task && task.kind === 'in_game');
     setError(null);
     setComment('');
-  }, [task]);
+  }, [task, defaultAssigneeId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -210,13 +216,16 @@ export function TaskDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-900/40 p-4"
+      className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/40 p-4"
       data-grid-control
       data-testid="task-dialog"
       {...blockGridPointerEvents}
     >
       <form className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6" onSubmit={save}>
-        <h2 className="text-lg font-black mb-4">{task ? 'Edit task' : 'New task'}</h2>
+        <h2 className={`text-lg font-black ${task ? 'mb-1' : 'mb-4'}`}>{task ? 'Edit task' : 'New task'}</h2>
+        {task && (
+          <TaskCreated createdAt={task.createdAt} now={now} className="text-xs text-slate-500 mb-4" />
+        )}
         {!!task?.tags?.length && (
           <div className="flex flex-wrap gap-1 mb-3">
             <TaskTags tags={task.tags} />
@@ -332,7 +341,7 @@ export function TaskDialog({
                   <legend className="text-xs font-bold text-slate-500">Projects</legend>
                   <div className="max-h-28 overflow-y-auto space-y-1">
                     {projects.length === 0 && <p className="text-[11px] text-slate-400">No projects yet.</p>}
-                    {projects.map((project) => (
+                    {[...projects].sort((a, b) => compareText(a.name, b.name)).map((project) => (
                       <label key={project.id} className="flex items-center gap-2 text-xs">
                         <input
                           type="checkbox"

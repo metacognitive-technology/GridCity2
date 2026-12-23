@@ -101,6 +101,57 @@ test.describe('people panel', () => {
   });
 });
 
+test('a vehicle passenger name opens their panel on the saved travel preference', async ({ page }) => {
+  await createFreshRoom(page);
+
+  await page.getByRole('button', { name: 'Roads', exact: true }).click();
+  await page.getByTitle('Straight Road').click();
+  const canvas = page.locator('.flex-1.relative').first();
+  const box = await canvas.boundingBox();
+  expect(box).toBeTruthy();
+  await page.mouse.click(box!.x + 140, box!.y + 160);
+
+  await page.getByRole('button', { name: 'Build', exact: true }).click();
+  await page.getByTitle('Home').click();
+  await page.mouse.click(box!.x + 280, box!.y + 200);
+
+  await page.getByTitle('People & Families').click();
+  const people = page.getByTestId('people-panel');
+  await people.getByRole('button', { name: 'Populate houses' }).click();
+  const row = page.locator('[data-person-row]').first();
+  await expect(row).toBeVisible();
+  const personId = await row.getAttribute('data-person-row');
+  expect(personId).toBeTruthy();
+
+  await row.locator('input[type=checkbox]').check();
+  await people.getByTestId('travel-pref-train').click();
+  await expect(people.getByTestId('travel-pref-train')).toBeChecked();
+  await expect(people.getByTestId('travel-pref-car')).not.toBeChecked();
+
+  await page.getByRole('button', { name: 'Cars', exact: true }).click();
+  await page.getByTitle('Add car(s)').click();
+  await page.getByTitle('Open floating drive panel(s) for selected').click();
+
+  await page.getByTitle('People & Families').click();
+  const mapIcon = page.getByTestId(`person-map-icon-${personId}`);
+  await expect(mapIcon).toHaveCount(1);
+  await people.getByTestId('people-control-board-passenger').click();
+  await expect(mapIcon).toHaveCount(0);
+
+  const name = page.getByTestId(`vehicle-passenger-${personId}`);
+  await expect(name).toBeVisible();
+  await name.click();
+
+  const personPanel = page.locator('.fixed').filter({ has: page.getByTestId('person-go-home') });
+  await expect(personPanel.getByTestId('travel-pref-train')).toBeChecked();
+  await expect(personPanel.getByTestId('travel-pref-car')).not.toBeChecked();
+  await expect(people.getByTestId('travel-pref-train')).toBeChecked();
+  await expect(people.getByTestId('travel-pref-walk')).not.toBeChecked();
+
+  await people.getByTestId('people-control-alight').click();
+  await expect(mapIcon).toHaveCount(1);
+});
+
 test('cul-de-sac tile is on the road palette', async ({ page }) => {
   await createFreshRoom(page);
   await page.getByRole('button', { name: 'Roads', exact: true }).click();

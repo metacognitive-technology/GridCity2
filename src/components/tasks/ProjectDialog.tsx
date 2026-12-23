@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../../api';
 import { blockGridPointerEvents } from '../dockEvents';
-import type { ProjectItem, TaskItem } from './types';
+import { MultiSelectList } from './MultiSelectList';
+import { compareText, type ProjectItem, type TaskItem } from './types';
 
 type Draft = {
   name: string;
@@ -17,11 +18,6 @@ function fromProject(project: ProjectItem | null): Draft {
     status: project?.status || 'active',
     taskIds: project?.taskIds ? [...project.taskIds] : [],
   };
-}
-
-function toggle(list: string[], id: string, on: boolean): string[] {
-  if (on) return list.includes(id) ? list : [...list, id];
-  return list.filter((item) => item !== id);
 }
 
 export function ProjectDialog({
@@ -119,27 +115,18 @@ export function ProjectDialog({
           rows={2}
           className="w-full mb-3 px-3 py-2 rounded-xl border border-slate-200"
         />
-        <fieldset className="mb-3">
-          <legend className="text-xs font-bold text-slate-500 mb-1">Tasks</legend>
-          <div className="max-h-40 overflow-y-auto space-y-1 border border-slate-100 rounded-xl p-2">
-            {tasks.length === 0 && <p className="text-xs text-slate-400">No tasks yet.</p>}
-            {tasks.map((task) => (
-              <label key={task.id} className="flex items-center gap-2 text-xs">
-                <input
-                  type="checkbox"
-                  data-testid="project-task-option"
-                  data-task-id={task.id}
-                  checked={draft.taskIds.includes(task.id)}
-                  onChange={(e) => setDraft((prev) => ({
-                    ...prev,
-                    taskIds: toggle(prev.taskIds, task.id, e.target.checked),
-                  }))}
-                />
-                <span className="truncate">{task.title}</span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
+        <MultiSelectList
+          legend="Tasks"
+          empty="No tasks yet."
+          listTestId="project-task-list"
+          optionTestId="project-task-option"
+          filterTestId="project-task-filter"
+          options={[...tasks]
+            .sort((a, b) => compareText(a.title, b.title))
+            .map((task) => ({ id: task.id, label: task.title }))}
+          selected={draft.taskIds}
+          onChange={(taskIds) => setDraft((prev) => ({ ...prev, taskIds }))}
+        />
         {error && <p className="text-sm text-red-600 mb-3">{error}</p>}
         <div className="flex gap-2">
           <button type="submit" disabled={busy || !draft.name.trim()} data-testid="project-save" className="flex-1 py-2 rounded-xl bg-blue-600 text-white text-sm font-bold disabled:opacity-50">

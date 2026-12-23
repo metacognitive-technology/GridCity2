@@ -14,3 +14,13 @@ coverage/
 /playwright/.cache/
 /e2e/.tmp/
 
+
+# Local junk / scratch (kept out of the baseline commit of the deployed v1.54 tree)
+*.db
+.grok-*-prompt.md
+.run-grok-*.sh
+.antigravitycli/
+.escalate-*
+.escalations-*
+*.bak-*
+.grok-*

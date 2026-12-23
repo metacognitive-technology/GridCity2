@@ -11,6 +11,7 @@ import {
 import { motion } from 'motion/react';
 
 import { RailcarType } from '../types';
+import { isRailWye, wyeBranchPose, wyeHandOf } from '../railWye';
 
 interface VehicleProps {
   id: string;
@@ -30,6 +31,8 @@ interface VehicleProps {
   type?: 'car' | 'train' | 'semi' | 'fire-truck' | 'police' | 'ambulance' | 'tow-truck' | 'taxi' | 'bus';
   trailers?: number;
   railcars?: RailcarType[];
+  /** 0–1 along a rail-wye diverging curve. */
+  railBranchT?: number;
   tilePart?: 'anchor' | 'member';
   tileLocalX?: number;
   tileLocalY?: number;
@@ -37,13 +40,19 @@ interface VehicleProps {
   tileH?: number;
   parkingStopUntil?: number;
   trafficStopUntil?: number;
-  trafficStopReason?: 'stop-sign' | 'stoplight' | 'yield' | 'vehicle' | 'pedestrian';
+  trafficStopReason?: 'stop-sign' | 'stoplight' | 'yield' | 'vehicle' | 'pedestrian' | 'crossing';
   parkingStallIndex?: number;
   lastParkingKey?: string;
   /** When false, service vehicle light bar is dark (default true for service types). */
   emergencyLightsOn?: boolean;
   /** Bus route service phase (boarding at stop / refueling at station) */
   busPhase?: 'route' | 'boarding' | 'to-station' | 'refueling';
+  /** Public route number painted on the bus so riders can match it. */
+  busRouteNumber?: number;
+  /** D pill: a person is in the driver seat. */
+  driverPresent?: boolean;
+  /** P pill: passengers aboard, excluding the driver. */
+  passengerCount?: number;
   /** Wall-clock ms when boarding dwell ends */
   busStopUntil?: number;
   /** Whole seconds of refuel remaining at station */
@@ -471,11 +480,12 @@ const Railcar: React.FC<{
 export const Vehicle: React.FC<VehicleProps> = ({ 
   id, x, y, heading, lane, progress, color, zIndex, exitHeading,
   isMoving, destination,
-  type = 'car', trailers = 0, railcars = [],
+  type = 'car', trailers = 0, railcars = [], railBranchT,
   tileType, tileRotation, tilePart, tileLocalX = 0, tileLocalY = 0, tileW = 1, tileH = 1,
   parkingStopUntil, trafficStopUntil, trafficStopReason, parkingStallIndex = 0, lastParkingKey,
   emergencyLightsOn,
-  busPhase, busStopUntil, busRefuelTicks, busRefuelAccumMs,
+  busPhase, busStopUntil, busRefuelTicks, busRefuelAccumMs, busRouteNumber,
+  driverPresent, passengerCount = 0,
   towedVehicleId, towedById,
   onSelect, onTrailerSelect, onRailcarSelect,
   trailerCargos, railcarCargos, selectedRailcarIndex, showCargoLabels,
@@ -539,7 +549,9 @@ export const Vehicle: React.FC<VehicleProps> = ({
     busRefuelAccumMs,
   ]);
 
-  const roadPose = getTrajectory(x, y, heading, targetHeading, lane, progress, tileType);
+  const roadPose = isRailWye(tileType) && typeof railBranchT === 'number'
+    ? wyeBranchPose(x, y, heading, railBranchT, tileLocalX, tileLocalY, tileRotation || 0, wyeHandOf(tileType) ?? 'right')
+    : getTrajectory(x, y, heading, targetHeading, lane, progress, tileType);
 
   const isParkedCell =
     !!tileType &&
@@ -685,6 +697,60 @@ export const Vehicle: React.FC<VehicleProps> = ({
         transition={POSE_TRANSITION}
         {...vehicleSelectHandlers(onSelect)}
       >
+        {(driverPresent || passengerCount > 0) && (
+          <div
+            data-testid={`vehicle-occupancy-${id}`}
+            style={{
+              position: 'absolute',
+              // Buses are long: sit on the body center. Other vehicles keep the pills ahead of the nose.
+              top: type === 'bus' ? '50%' : -14,
+              left: '50%',
+              transform:
+                type === 'bus'
+                  ? `translate(-50%, -50%) rotate(${-displayRotation}deg)`
+                  : `translateX(-50%) rotate(${-displayRotation}deg)`,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 2,
+              zIndex: 6,
+              pointerEvents: 'none',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {driverPresent && (
+              <span
+                data-testid={`vehicle-driver-pill-${id}`}
+                style={{
+                  background: '#4f46e5',
+                  color: '#fff',
+                  borderRadius: 999,
+                  fontSize: 8,
+                  fontWeight: 800,
+                  lineHeight: 1,
+                  padding: '2px 4px',
+                }}
+              >
+                D
+              </span>
+            )}
+            {passengerCount > 0 && (
+              <span
+                data-testid={`vehicle-passenger-pill-${id}`}
+                style={{
+                  background: '#0369a1',
+                  color: '#fff',
+                  borderRadius: 999,
+                  fontSize: 8,
+                  fontWeight: 800,
+                  lineHeight: 1,
+                  padding: '2px 4px',
+                }}
+              >
+                P{passengerCount}
+              </span>
+            )}
+          </div>
+        )}
         {/* Windshield */}
         {type !== 'train' && (
           <div 
@@ -710,6 +776,29 @@ export const Vehicle: React.FC<VehicleProps> = ({
         {/* Bus markings */}
         {type === 'bus' && (
           <>
+            {busRouteNumber != null && (
+              <div
+                data-testid={`bus-route-badge-${id}`}
+                style={{
+                  position: 'absolute',
+                  top: -12,
+                  left: '50%',
+                  transform: `translateX(-50%) rotate(${-displayRotation}deg)`,
+                  background: '#fff',
+                  color: '#1d4ed8',
+                  border: '1.5px solid #1d4ed8',
+                  borderRadius: 999,
+                  fontSize: 9,
+                  fontWeight: 800,
+                  lineHeight: 1,
+                  padding: '2px 4px',
+                  zIndex: 5,
+                  pointerEvents: 'none',
+                }}
+              >
+                {busRouteNumber}
+              </div>
+            )}
             <div style={{ position: 'absolute', top: '38%', left: '8%', right: '8%', height: '28%', display: 'flex', gap: 2, justifyContent: 'space-between' }}>
               {[0, 1, 2, 3].map(i => (
                 <div key={i} style={{ flex: 1, backgroundColor: '#93c5fd', borderRadius: 1, border: '1px solid #1e40af' }} />

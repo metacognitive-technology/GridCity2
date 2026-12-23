@@ -20,6 +20,8 @@ import {
   DIVIDER_RIGHT,
   RAIL_LEFT,
   RAIL_RIGHT,
+  RAIL_TIE_END,
+  RAIL_TIE_START,
   ROAD_INSET_2L,
   ROAD_INSET_4L,
   ROAD_OUTER_2L,
@@ -31,8 +33,11 @@ import {
   ROUNDABOUT_OUTER_R,
   TILE_CENTER,
   TILE_PX,
+  busStopBayRects,
 } from '../roadGeometry';
 import { getVehiclePose } from '../vehicleShapes';
+import { activeCrossingKeys } from '../railCrossing';
+import { wyeCellArt, wyeCellHasStraight, type WyeHand } from '../railWye';
 
 const TILE = 1; // world units per grid cell
 /** Euclidean draw radius so the tile horizon stays constant as the camera yaws. */
@@ -1527,6 +1532,8 @@ function pushRoadTileVisual(
   type: string,
   rot: number,
   ySurface: number,
+  localX = 0,
+  localY = 0,
 ) {
   const yMark = ySurface + MARK_LIFT;
   const asphalt = rgb(ROAD_ASPHALT, 1);
@@ -1575,13 +1582,14 @@ function pushRoadTileVisual(
     type === 'rail-trestle'
   ) {
     drawNSAsphalt(0, TILE_PX);
-    // Bus pull-out bay on east curb (right in local tile space)
+    // Pull-out on each curb. East serves local-north; west serves local-south.
     if (type === 'road-bus-stop' || type === 'road-4lane-bus-stop') {
-      const bayX0 = is4Lane ? ROAD_OUTER_4L : ROAD_OUTER_2L;
-      pushLocalRect(
-        faces, cam, w, h, gx, gz, rot, ySurface,
-        bayX0, 12, Math.min(TILE_PX, bayX0 + 14), 52, asphalt,
-      );
+      for (const bay of busStopBayRects(type === 'road-4lane-bus-stop')) {
+        pushLocalRect(
+          faces, cam, w, h, gx, gz, rot, ySurface,
+          bay.x0, bay.y0, bay.x1, bay.y1, asphalt,
+        );
+      }
     }
   } else if (
     type === 'road-curve' ||
@@ -1711,6 +1719,8 @@ function pushRoadTileVisual(
         asphalt,
       );
     }
+  } else if (type === 'rail-wye' || type === 'rail-wye-left') {
+    // Grass shows through. Rails are drawn with the other rail markings.
   } else if (type.startsWith('road-') || type.startsWith('rail-')) {
     pushLocalRect(faces, cam, w, h, gx, gz, rot, ySurface, 0, 0, TILE_PX, TILE_PX, asphalt);
   }
@@ -1744,20 +1754,66 @@ function pushRoadTileVisual(
     } else {
       const yTies = type.includes('end') ? [40, 56] : [8, 24, 40, 56];
       const y0 = type.includes('end') ? TILE_CENTER : 0;
-      for (const ty of yTies) {
-        pushLocalRect(
-          faces, cam, w, h, gx, gz, rot, yMark,
-          RAIL_LEFT - 3, ty - 2, RAIL_RIGHT + 3, ty + 2, RAIL_TIE,
-        );
+      const wyeHand: WyeHand | null = type === 'rail-wye-left' ? 'left' : type === 'rail-wye' ? 'right' : null;
+      if (!wyeHand || wyeCellHasStraight(localX, wyeHand)) {
+        for (const ty of yTies) {
+          pushLocalRect(
+            faces, cam, w, h, gx, gz, rot, yMark,
+            RAIL_TIE_START, ty - 2, RAIL_TIE_END, ty + 2, RAIL_TIE,
+          );
+        }
+        pushLocalRect(faces, cam, w, h, gx, gz, rot, yMark, RAIL_LEFT, y0, RAIL_LEFT + 2, TILE_PX, RAIL_METAL);
+        pushLocalRect(faces, cam, w, h, gx, gz, rot, yMark, RAIL_RIGHT, y0, RAIL_RIGHT + 2, TILE_PX, RAIL_METAL);
       }
-      pushLocalRect(faces, cam, w, h, gx, gz, rot, yMark, RAIL_LEFT, y0, RAIL_LEFT + 2, TILE_PX, RAIL_METAL);
-      pushLocalRect(faces, cam, w, h, gx, gz, rot, yMark, RAIL_RIGHT, y0, RAIL_RIGHT + 2, TILE_PX, RAIL_METAL);
+      if (wyeHand) {
+        const art = wyeCellArt(localX, localY, wyeHand);
+        const pushStrip = (pts: { x: number; y: number }[]) => {
+          for (let i = 1; i < pts.length; i++) {
+            const a = pts[i - 1];
+            const b = pts[i];
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const inv = 1 / (Math.hypot(dx, dy) || 1);
+            const nx = -dy * inv;
+            const ny = dx * inv;
+            pushLocalQuad(
+              faces, cam, w, h, gx, gz, rot, yMark,
+              [
+                [a.x + nx, a.y + ny],
+                [b.x + nx, b.y + ny],
+                [b.x - nx, b.y - ny],
+                [a.x - nx, a.y - ny],
+              ],
+              RAIL_METAL,
+            );
+          }
+        };
+        for (const strip of art.left) pushStrip(strip);
+        for (const strip of art.right) pushStrip(strip);
+        for (const [a, b] of art.ties) {
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const inv = 2 / (Math.hypot(dx, dy) || 1);
+          const nx = -dy * inv;
+          const ny = dx * inv;
+          pushLocalQuad(
+            faces, cam, w, h, gx, gz, rot, yMark,
+            [
+              [a.x + nx, a.y + ny],
+              [b.x + nx, b.y + ny],
+              [b.x - nx, b.y - ny],
+              [a.x - nx, a.y - ny],
+            ],
+            RAIL_TIE,
+          );
+        }
+      }
       if (type.includes('cross') || type.endsWith('-t') || type.includes('rail-t')) {
         const xMax = type.includes('cross') ? TILE_PX : TILE_CENTER;
         for (const tx of type.includes('cross') ? [8, 24, 40, 56] : [8, 24]) {
           pushLocalRect(
             faces, cam, w, h, gx, gz, rot, yMark,
-            tx - 2, RAIL_LEFT - 3, tx + 2, RAIL_RIGHT + 3, RAIL_TIE,
+            tx - 2, RAIL_TIE_START, tx + 2, RAIL_TIE_END, RAIL_TIE,
           );
         }
         pushLocalRect(faces, cam, w, h, gx, gz, rot, yMark, 0, RAIL_LEFT, xMax, RAIL_LEFT + 2, RAIL_METAL);
@@ -1812,13 +1868,14 @@ function pushRoadTileVisual(
         TILE_CENTER - 1, 44, TILE_CENTER + 1, 56, MARK_WHITE,
       );
     }
-    // Yellow curb line for bus bay
+    // Yellow curb line on each bus bay
     if (type === 'road-bus-stop' || type === 'road-4lane-bus-stop') {
-      const bayX = type === 'road-4lane-bus-stop' ? ROAD_OUTER_4L : ROAD_OUTER_2L;
-      pushDashedLineNS(
-        faces, cam, w, h, gx, gz, rot, yMark,
-        bayX, 12, 52, 4, 3, 1, MARK_YELLOW,
-      );
+      for (const bay of busStopBayRects(type === 'road-4lane-bus-stop')) {
+        pushDashedLineNS(
+          faces, cam, w, h, gx, gz, rot, yMark,
+          bay.innerX, bay.y0, bay.y1, 4, 3, 1, MARK_YELLOW,
+        );
+      }
     }
   } else if (
     type === 'road-curve' ||
@@ -2191,6 +2248,7 @@ function collectFaces(
   now: number,
 ): Face[] {
   const faces: Face[] = [];
+  const activeCrossings = activeCrossingKeys(grid, vehicles);
   // Anchor the loaded disk to the vehicle/person cell so look-around / heading
   // (which only nudge the camera a few tenths) cannot pop tiles at the horizon.
   const cx = vehicle.x;
@@ -2291,6 +2349,8 @@ function collectFaces(
             top.type,
             top.rotation || 0,
             yBase + 0.02,
+            top.localX ?? 0,
+            top.localY ?? 0,
           );
         } else {
           pushBox(
@@ -2320,7 +2380,19 @@ function collectFaces(
           top.type,
           top.rotation || 0,
           yBase,
+          top.localX ?? 0,
+          top.localY ?? 0,
         );
+        if (top.type === 'rail-road-crossing') {
+          const flashing = activeCrossings.has(`${gx},${gz}`);
+          const phase = Math.floor(now / 400) % 2;
+          const dim: RGB = [90, 36, 36];
+          const hot: RGB = [239, 40, 40];
+          const a = flashing ? (phase === 0 ? hot : dim) : dim;
+          const b = flashing ? (phase === 1 ? hot : dim) : dim;
+          pushBox(faces, cam, w, h, gx + 0.08, gz + 0.08, gx + 0.18, gz + 0.18, 0.2, 0.42, a);
+          pushBox(faces, cam, w, h, gx + 0.82, gz + 0.82, gx + 0.92, gz + 0.92, 0.2, 0.42, b);
+        }
       } else if (style.kind === 'parking') {
         pushGroundTile(faces, cam, w, h, gx, gz, style.color, yBase);
         // Simple stall lines (amber) — match parking bay feel from Tile art

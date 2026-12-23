@@ -1,18 +1,22 @@
 import { expect, test } from '@playwright/test';
 import type { BuildingConfig, GridData, GridTile, Vehicle } from '../src/types';
-import { traceBusRouteCells, traceRoadLeg } from '../src/busRouteOverlay';
+import { isLegalRoadHop, traceBusRouteCells, traceRoadLeg } from '../src/busRouteOverlay';
 import {
   addBusRoute,
   appendBusRouteStop,
   assignBusToRoute,
   busRoutesOf,
   deleteBusRoute,
+  busStopIndexForGap,
+  moveBusRouteStop,
   releaseBusesFromRoute,
   resolveBusRouteId,
+  setBusRouteNumber,
   stampRouteIds,
   syncAssignedBuses,
   withBusRoutes,
 } from '../src/busRoutes';
+import { planBusJourney, type CatalogRoute } from '../src/busJourney';
 
 function station(partial: Partial<BuildingConfig> = {}): BuildingConfig {
   return {
@@ -39,11 +43,10 @@ function bus(partial: Partial<Vehicle> & { id: string }): Vehicle {
   };
 }
 
-function roadGrid(keys: string[]): GridData {
+function roadGrid(keys: string[], tile: GridTile = { type: 'road-cross', rotation: 0 }): GridData {
   const grid: GridData = {};
   for (const key of keys) {
-    const tile: GridTile = { type: 'road-straight', rotation: 0 };
-    grid[key] = [tile];
+    grid[key] = [{ ...tile }];
   }
   return grid;
 }
@@ -59,6 +62,49 @@ test('route overlay follows roads between stops and closes the loop', () => {
   expect(keys).toContain('2,2');
   expect(keys[keys.length - 1]).toBe('0,0');
   expect(keys.filter(k => k === '5,5')).toEqual([]);
+});
+
+test('route overlay obeys lane connections and one-way direction', () => {
+  const northSouth: GridData = {
+    '0,0': [{ type: 'road-straight', rotation: 0 }],
+    '1,0': [{ type: 'road-straight', rotation: 0 }],
+    '0,1': [{ type: 'road-straight', rotation: 0 }],
+  };
+  expect(traceRoadLeg(northSouth, { x: 0, y: 0 }, { x: 1, y: 0 })).toEqual([
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+  ]);
+  expect(isLegalRoadHop(northSouth, { x: 0, y: 0 }, { x: 1, y: 0 })).toBe(false);
+  expect(isLegalRoadHop(northSouth, { x: 0, y: 0 }, { x: 0, y: 1 })).toBe(true);
+  expect(traceRoadLeg(northSouth, { x: 0, y: 0 }, { x: 0, y: 1 })).toEqual([
+    { x: 0, y: 0 },
+    { x: 0, y: 1 },
+  ]);
+
+  const eastbound = roadGrid(['0,0', '1,0', '2,0'], { type: 'road-oneway-straight', rotation: 90 });
+  expect(traceRoadLeg(eastbound, { x: 0, y: 0 }, { x: 2, y: 0 })).toEqual([
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 2, y: 0 },
+  ]);
+  expect(traceRoadLeg(eastbound, { x: 2, y: 0 }, { x: 0, y: 0 })).toEqual([
+    { x: 2, y: 0 },
+    { x: 0, y: 0 },
+  ]);
+
+  const around: GridData = {};
+  for (const key of ['0,0', '1,0', '2,0', '2,1', '1,1', '0,1']) {
+    around[key] = [{
+      type: key === '1,0' ? 'road-oneway-straight' : 'road-cross',
+      rotation: key === '1,0' ? 90 : 0,
+    }];
+  }
+  expect(traceRoadLeg(around, { x: 0, y: 0 }, { x: 2, y: 0 }).map(p => `${p.x},${p.y}`)).toEqual([
+    '0,0', '1,0', '2,0',
+  ]);
+  const back = traceRoadLeg(around, { x: 2, y: 0 }, { x: 0, y: 0 }).map(p => `${p.x},${p.y}`);
+  expect(back).toEqual(['2,0', '2,1', '1,1', '0,1', '0,0']);
+  expect(back).not.toContain('1,0');
 });
 
 test('route overlay draws a direct segment when stops are not on a connected road', () => {
@@ -77,6 +123,7 @@ test('legacy single route becomes a stable Route 1', () => {
   expect(first).toHaveLength(1);
   expect(first[0].id).toBe('br-legacy-10,10');
   expect(first[0].name).toBe('Route 1');
+  expect(first[0].number).toBe(1);
   expect(first[0].stops).toEqual(['1,1', '2,2']);
   expect(second[0].id).toBe(first[0].id);
 });
@@ -105,8 +152,42 @@ test('a station keeps several routes and each bus takes one', () => {
   expect(resolveBusRouteId(vehicles.north, routes)).toBe(downtown.id);
   expect(resolveBusRouteId(vehicles.south, routes)).toBe(uptown.id);
   expect(vehicles.north.busRoute).toEqual(['3,1', '5,1']);
+  expect(vehicles.north.busRouteNumber).toBe(1);
   expect(vehicles.south.busRoute).toEqual(['8,1']);
+  expect(vehicles.south.busRouteNumber).toBe(2);
   expect(vehicles.north.isMoving).toBe(false);
+});
+
+test('dragging a stop reorders the route and the bus keeps its current stop', () => {
+  let cfg = withBusRoutes(station({ busFleetIds: ['north'] }), [
+    { id: 'br-a', name: 'Downtown', number: 1, stops: ['1,0', '2,0', '3,0'] },
+  ]);
+  expect(busStopIndexForGap(0, 0)).toBe(0);
+  expect(busStopIndexForGap(0, 3)).toBe(2);
+  expect(busStopIndexForGap(2, 0)).toBe(0);
+  expect(busStopIndexForGap(1, 1)).toBe(1);
+  expect(busStopIndexForGap(1, 2)).toBe(1);
+  cfg = moveBusRouteStop(cfg, 'br-a', 2, busStopIndexForGap(2, 0));
+  expect(busRoutesOf(cfg)[0].stops).toEqual(['3,0', '1,0', '2,0']);
+  const running = bus({
+    id: 'north',
+    busRouteId: 'br-a',
+    busRoute: ['1,0', '2,0', '3,0'],
+    busRouteIndex: 1,
+    busPhase: 'route',
+    isMoving: true,
+    destination: { x: 2, y: 0 },
+  });
+  const synced = syncAssignedBuses(
+    { north: running },
+    '10,10',
+    'br-a',
+    busRoutesOf(cfg)[0].stops,
+    1,
+  );
+  expect(synced.north.busRoute).toEqual(['3,0', '1,0', '2,0']);
+  expect(synced.north.busRouteIndex).toBe(2);
+  expect(synced.north.destination).toEqual({ x: 2, y: 0 });
 });
 
 test('editing one route updates only the buses assigned to it', () => {
@@ -159,6 +240,37 @@ test('deleting a route clears only that route’s buses', () => {
   expect(vehicles.north.busStationKey).toBe('10,10');
   expect(vehicles.south.busRouteId).toBe('br-b');
   expect(vehicles.south.isMoving).toBe(true);
+});
+
+test('route numbers stay unique and copy onto the assigned bus', () => {
+  let cfg = station();
+  const first = addBusRoute(cfg, 'Local');
+  cfg = first.cfg;
+  const second = addBusRoute(cfg, 'Cross');
+  cfg = second.cfg;
+  expect(busRoutesOf(cfg).map(r => r.number)).toEqual([1, 2]);
+
+  cfg = setBusRouteNumber(cfg, first.route.id, 12);
+  expect(busRoutesOf(cfg).find(r => r.id === first.route.id)?.number).toBe(12);
+  const blocked = setBusRouteNumber(cfg, second.route.id, 12);
+  expect(blocked).toBe(cfg);
+  expect(busRoutesOf(cfg).find(r => r.id === second.route.id)?.number).toBe(2);
+
+  const local = busRoutesOf(cfg)[0];
+  const assigned = assignBusToRoute(bus({ id: 'north' }), local, '10,10');
+  expect(assigned.busRouteNumber).toBe(12);
+});
+
+test('a rider changes routes when one line does not reach the destination', () => {
+  const routes: CatalogRoute[] = [
+    { stationKey: '0,2', id: 'r1', number: 1, name: 'Local', stops: ['2,0', '9,0', '10,0'] },
+    { stationKey: '0,2', id: 'r2', number: 12, name: 'Express', stops: ['9,0', '16,0'] },
+  ];
+  const legs = planBusJourney({ x: 0, y: 0 }, '17,0', routes);
+  expect(legs).toEqual([
+    { routeId: 'r1', routeNumber: 1, boardKey: '2,0', alightKey: '9,0' },
+    { routeId: 'r2', routeNumber: 12, boardKey: '9,0', alightKey: '16,0' },
+  ]);
 });
 
 test('a bus with a matching stop list picks up the legacy route id', () => {

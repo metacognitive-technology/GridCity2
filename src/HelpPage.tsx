@@ -311,9 +311,17 @@ export default function HelpPage() {
               <li>
                 <strong>Bottom-right control pad</strong> — grid lines, reset view, zoom, and every
                 simulation panel (cars, semis, trains, service, people, traffic, drive panels,
-                logistics, plant growth, factories).
+                logistics, plant growth, factories, tasks).
               </li>
             </ul>
+            <Sub>Tasks</Sub>
+            <p>
+              <strong>My Tasks</strong> and <strong>All</strong> each have a keyword box. Every word you type must
+              appear in the title, notes, assignee, or tags. The task lists inside a goal or project
+              use the same kind of keyword on task titles. A task you already checked stays checked
+              when the keyword hides it. Each task has a status menu: Started, In progress, Waiting,
+              and Done. New Request and New Idea open above every other panel.
+            </p>
             <Sub>Top of the map</Sub>
             <p>
               The <strong>city clock</strong> sits at the top center. It drives people schedules.
@@ -441,11 +449,11 @@ export default function HelpPage() {
                   </tr>
                   <tr>
                     <td className="py-2 pr-3"><Kbd>F</Kbd> / <Kbd>B</Kbd></td>
-                    <td className="py-2">Step one tile forward / backward. Also clears a stoplight hold so you can creep through.</td>
+                    <td className="py-2">Step one tile forward / backward. Also clears a stoplight or railroad-crossing hold so you can creep through.</td>
                   </tr>
                   <tr>
                     <td className="py-2 pr-3"><Kbd>L</Kbd> / <Kbd>R</Kbd></td>
-                    <td className="py-2">Set left / right turn intent at the next intersection. <Kbd>R</Kbd> rotates tiles instead if a palette tile is selected.</td>
+                    <td className="py-2">Set left / right turn intent at the next intersection. On a rail wye, in manual mode, the key toward the diverging rail takes that leg: <Kbd>R</Kbd> on a right wye, <Kbd>L</Kbd> on a left wye. <Kbd>R</Kbd> rotates tiles instead if a palette tile is selected.</td>
                   </tr>
                   <tr>
                     <td className="py-2 pr-3"><Kbd>U</Kbd></td>
@@ -483,12 +491,13 @@ export default function HelpPage() {
               <li>4-lane straight, curve, T, cross, bridge, and 2-to-4 transition.</li>
               <li>Roundabout quarter (and its mirror) for a multi-tile circle.</li>
               <li>4-way roundabout: 2-lane roads on all four sides, one circular lane. Straight, left, right, or U-turn.</li>
-              <li>2-lane and 4-lane bus-stop bays (curbside pull-outs).</li>
+              <li>2-lane and 4-lane bus stops. Each tile has a pull-out on both curbs.</li>
               <li>Parking lots: 1×1, 1×2, 1×3, 2×2, 2×4, 4×4.</li>
             </ul>
             <Sub>Rails</Sub>
             <ul className="list-disc pl-5 space-y-1">
               <li>Straight, curve, T-junction, crossing, end, trestle (elevated).</li>
+              <li>Rail wye right and rail wye left (2×2). Before you rotate either one, two north cells are rail ports and one south cell is the stem. The right wye stem is the south-west cell and the curve leaves east. The left wye is that tile mirrored: stem on the south-east cell, curve to the west.</li>
               <li>Rail-road crossing (grade crossing with a road).</li>
             </ul>
             <Sub>Build</Sub>
@@ -559,14 +568,27 @@ export default function HelpPage() {
               closed hopper, open hopper, tank), and place them on track.
             </p>
             <ul className="list-disc pl-5 space-y-1.5">
-              <li>Trains ignore road turn/lane keys. They follow rail connectivity and heading.</li>
+              <li>Trains ignore road lane keys. They follow rail connectivity and heading.</li>
+              <li>
+                A rail wye is 2×2. Before you rotate it, both north cells are rail
+                ports and one south cell is the stem. On the right wye that stem is
+                the south-west cell: a train stays on the straight left leg, or takes
+                the right leg when <Kbd>R</Kbd> is set or that leg is the way to its
+                destination. The left wye is the mirror, stem on the south-east cell,
+                and <Kbd>L</Kbd> takes the curve. A train on either north leg leaves
+                through the stem. It does not cross from one north leg to the other.
+                Railcars follow the locomotive.
+              </li>
               <li>
                 Cargo-capable railcars (everything except passenger) can be clicked to inspect and
                 transfer goods with nearby economy buildings.
               </li>
               <li>
                 Train stations (small and large) are economy buildings you can name and stock.
-                Large stations occupy a 2×2 footprint.
+                Large stations occupy a 2×2 footprint. A train with a passenger car does not
+                stop with the engine on the station rail. The engine pulls onto the next tile
+                so the first passenger car sits beside the station deck, then dwells while
+                people board and step off.
               </li>
               <li>Rail-road crossings let road and rail share a cell; road traffic still uses the road layer.</li>
             </ul>
@@ -802,16 +824,25 @@ export default function HelpPage() {
                 to remove. Hover a tile to see sign IDs.
               </li>
               <li>
-                <strong>Stoplight</strong> — click a lane-end position. Lights cycle red → green →
-                yellow with per-phase durations, or <strong>Manual toggle only</strong>. Click the
-                colored dot (or the light on the map) to cycle the phase.
+                <strong>Stoplight</strong> — click a lane-end position on a road. Lights cycle red →
+                green → yellow with per-phase durations, or <strong>Manual toggle only</strong>.
+                Click the colored dot (or the light on the map) to cycle the phase. The same tool
+                on a rail tile places a track signal: red and green only, and only trains obey it.
+                Road vehicles ignore track signals, and trains ignore road lights.
               </li>
             </ul>
             <p>
-              Select two or more lights and <strong>Link &amp; coordinate phases</strong> so they
-              share a group. Unlink splits them. Each list has a select-all checkbox that selects
-              only that list. You can also move a single selected control by clicking a new road
-              edge or lane.
+              A railroad crossing flashes red for road traffic when a train occupies that cell or
+              will reach it within three tiles along its direction of travel. Cars, trucks, buses,
+              and emergency vehicles stop before entering and may finish crossing if they are
+              already on it. The lamps stay dark when the train is moving away and its cars have
+              cleared the crossing.
+            </p>
+            <p>
+              Select two or more road lights and <strong>Link &amp; coordinate phases</strong> so
+              they share a group. Track signals are not linked. Unlink splits a group. Each list
+              has a select-all checkbox that selects only that list. You can also move a single
+              selected control by clicking a new road edge, lane, or rail.
             </p>
             <p>
               Size sliders scale stop signs and lights on the map. Hide all controls without deleting
@@ -880,6 +911,8 @@ export default function HelpPage() {
               <li>
                 Taxis have no human driver. A person whose preference is robotaxi waits where they are;
                 the station dispatches an owned taxi to pick them up and drop them at the destination.
+                When the destination is off the road, the taxi stops on the nearest road and lets them
+                out there, even if rails or other tiles keep that road more than two tiles away.
               </li>
               <li>
                 A taxi only accepts jobs from its owning station. Unassign it from the station window,
@@ -891,22 +924,43 @@ export default function HelpPage() {
             <ul className="list-disc pl-5 space-y-1.5">
               <li>
                 Place <strong>Bus Stop</strong> tiles along the road, and a <strong>Bus Station</strong>.
+                Each stop tile has a bay on both curbs, so one tile serves both directions.
+                A bus uses the right-hand bay for the way it is traveling.
               </li>
               <li>
-                In the station window, add as many routes as you need. Name each one, then click
-                bus-stop tiles in order (Esc to finish). The selected route is drawn on the map
-                as a blue line, with stops numbered in order.
+                In the station window, add as many routes as you need. Each route has a number and
+                a name. Click <strong>Add stops on map</strong>, then bus-stop tiles (Esc to finish).
+                Drag a stop and drop it in a gap (before the first, between stops, or after the last).
+                Click its coordinates to highlight that tile, and use × to remove it.
+                Click the selected route again to hide its details, stop pills, and the line on the map.
+                The selected route is drawn on the map as a blue line that
+                follows the roads, including one-way direction, with stops numbered in order.
+                A gap is drawn dashed when no legal road connects two stops. The number is painted
+                on each bus assigned to that route.
               </li>
               <li>
-                Add buses to the station fleet and assign each bus to one route. A bus cycles:{' '}
+                Add buses to the station fleet and assign each bus to one route. Click a bus in the
+                fleet to select it and open its control panel. That panel has a route menu, the
+                passenger count, and the passenger names. Click a passenger's name to open that
+                person's panel; the highlighted travel choice is their saved preference. A bus
+                stops on the bus-stop tile. A{' '}
+                <strong>D</strong> pill means a driver is aboard and a <strong>P</strong> pill shows
+                how many passengers are aboard. On a bus those pills sit in the middle of the bus. Driver and passenger person icons hide until they
+                leave the vehicle. After riders step off, they walk the curb beside the road
+                and the bus goes on once the lane ahead is clear. A bus cycles:{' '}
                 <em>route → boarding dwell at each stop → after N loops, return to station → refuel → route</em>.
               </li>
               <li>
-                People who prefer the bus walk to the nearest stop and board when the bus arrives.
-                They get off at the stop nearest their destination, then walk the rest of the way.
-                A train preference uses another mode to the nearest station, rides to the station
-                nearest the destination, then continues by car, bus, taxi, or on foot. Capacity is
-                limited by the vehicle’s seats.
+                People who prefer the bus choose a route that gets them closer. They walk to the
+                nearest stop on that route and wait on the curb they arrived on, without crossing
+                to the bay on the other side. They board a bus showing that number. They stay on until
+                the stop on the route closest to their destination, or until a stop where they can
+                change to the next route they need. Then they walk the rest of the way. A train
+                preference works the same way. They walk to the nearest station and wait there.
+                They board a train that is stopped at that station, and the train keeps its own
+                run. They stay on until the station nearest their destination, step off, and walk
+                the rest of the way. Trains stop at every station. Passengers board and step off
+                only while the train is stopped there. Capacity is limited by the vehicle’s seats.
               </li>
             </ul>
           </Section>

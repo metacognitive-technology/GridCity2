@@ -1,4 +1,5 @@
 import { getTrajectory } from './vehicleTrajectory';
+import { isRailWye, wyeBranchPose, wyeDrivePorts, wyeHandOf } from './railWye';
 import { driveExitPorts, getGroundRoadTile, getOneWayTravel, isRoundabout4Way, TILE_CONNECTIONS, type SignalContext } from './traffic';
 import { GridData, GridTile, Point, Vehicle } from './types';
 
@@ -29,6 +30,8 @@ const RAIL_TILE_CONNECTIONS: Record<string, number[]> = {
   'rail-end': [2],
   'rail-trestle': [0, 2],
   'rail-road-crossing': [0, 1, 2, 3],
+  'rail-wye': [0, 2],
+  'rail-wye-left': [0, 2],
 };
 
 const ALL_TILE_CONNECTIONS: Record<string, number[]> = {
@@ -133,7 +136,11 @@ export function resolveVehicleExit(
   const allowUTurn = !vehicle.manualOverride && vehicle.turnAroundAtDeadEnd !== false;
   const isRobotaxi = vehicle.type === 'taxi';
   const onBay = isRobotaxi && isDriveBay(tile);
-  const basePorts = onBay ? [0, 1, 2, 3] : (ALL_TILE_CONNECTIONS[tile.type] || []);
+  const basePorts = onBay
+    ? [0, 1, 2, 3]
+    : isRailWye(tile.type)
+      ? wyeDrivePorts(tile.localX ?? 0, tile.localY ?? 0, wyeHandOf(tile.type) ?? 'right')
+      : (ALL_TILE_CONNECTIONS[tile.type] || []);
   const ports = basePorts.map(p =>
     onBay ? p : (p + (tile.rotation || 0) / 90) % 4,
   );
@@ -195,7 +202,8 @@ export function resolveVehicleExit(
     exitHeading = (heading + 180) % 360;
   }
 
-  if (allowUTurn && !canLeaveToward(vehicle, grid, exitHeading)) {
+  // A blocked one-way exit does not reverse against the arrow.
+  if (allowUTurn && !oneWayFlow && !canLeaveToward(vehicle, grid, exitHeading)) {
     const back = (heading + 180) % 360;
     if (back !== exitHeading && canLeaveToward(vehicle, grid, back)) {
       exitHeading = back;
@@ -231,6 +239,18 @@ export function getVehiclePose(
 ): { posX: number; posY: number; rotation: number } {
   const exitHeading = computeExitHeading(vehicle, grid);
   const tile = findVehicleTile(grid[`${vehicle.x},${vehicle.y}`], vehicle.zIndex);
+  if (tile && vehicle.type === 'train' && isRailWye(tile.type) && typeof vehicle.railBranchT === 'number') {
+    return wyeBranchPose(
+      vehicle.x,
+      vehicle.y,
+      vehicle.heading,
+      vehicle.railBranchT,
+      tile.localX ?? 0,
+      tile.localY ?? 0,
+      tile.rotation || 0,
+      wyeHandOf(tile.type) ?? 'right',
+    );
+  }
   const { posX, posY, rotation } = getTrajectory(
     vehicle.x,
     vehicle.y,

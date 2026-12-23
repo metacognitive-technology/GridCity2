@@ -120,6 +120,8 @@ const MULTI_TILE_TYPES = new Set([
   'building-hospital',
   'building-taxi-station',
   'building-bus-station',
+  'rail-wye',
+  'rail-wye-left',
 ]);
 
 export function isMultiTileType(tile: string): boolean {
